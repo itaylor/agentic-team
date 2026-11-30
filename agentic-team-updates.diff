@@ -1,0 +1,721 @@
+diff --git a/README.md b/README.md
+index 2a21555..c2dba8a 100644
+--- a/README.md
++++ b/README.md
+@@ -25,19 +25,25 @@ It's my belief that the best Agentic Coding UI may not be the terminal or the ID
+ npm install @itaylor/agentic-team @itaylor/agentic-loop
+ ```
+ 
++You'll also need an AI SDK provider package, e.g.:
++
++```bash
++npm install @ai-sdk/anthropic
++# or @ai-sdk/openai, @ai-sdk/google, ai-sdk-ollama, etc.
++```
++
+ ## Quick Example
+ 
+ ```typescript
+ import { createAgentTeam } from '@itaylor/agentic-team';
++import { anthropic } from '@ai-sdk/anthropic';
+ 
+ // Create a team
+ const team = createAgentTeam({
+   teamId: 'project-001',
+   goal: 'Implement user authentication feature',
+   modelConfig: {
+-    provider: 'anthropic',
+-    model: 'claude-3-5-sonnet-20241022',
+-    apiKey: process.env.ANTHROPIC_API_KEY
++    languageModel: anthropic('claude-opus-4-5'),
+   },
+   manager: {
+     id: 'Morgan#1',
+@@ -91,11 +97,13 @@ Agents work on one task at a time. Additional tasks are queued automatically.
+ ### Messages
+ 
+ Agents communicate via `ask` and `tell`:
+-- **ask**: Sends a question and suspends the agent until reply arrives
++- **ask**: Sends a question and suspends the agent until reply arrives. Workers can only ask their manager; the manager can ask anyone (including external entities).
+ - **tell**: Sends a message or reply to a question
+ 
+ When an agent calls `ask`, their session suspends (using agentic-loop's suspension mechanism). When a reply is delivered, the agent can be resumed.
+ 
++The manager is the sole gateway for external communication. When a worker needs information from an outside party, it asks the manager, who then decides whether to answer from its own knowledge or relay the question externally via `ask`. This keeps the manager fully informed and prevents workers from independently contacting external entities.
++
+ The manager can also suspend by calling `wait_for_task_completions()` after assigning work. This prevents the manager from looping unnecessarily while waiting for team members to finish. The manager automatically resumes when task completion notifications arrive.
+ 
+ ### Built-in Tools
+@@ -110,7 +118,7 @@ The manager can also suspend by calling `wait_for_task_completions()` after assi
+ 
+ **Team Member Tools:**
+ - `get_task_brief()` - Re-read current task details
+-- `ask(to, question)` - Ask for help (suspends)
++- `ask(question)` - Ask the manager a question (suspends; manager answers or escalates externally)
+ - `tell(to, message, inReplyTo?)` - Send message
+ - `task_complete(summary)` - Complete current task (built-in from agentic-loop)
+ 
+@@ -136,6 +144,27 @@ Creates a new agent team coordinator.
+ }
+ ```
+ 
++**ModelConfig:**
++```typescript
++{
++  languageModel: LanguageModel;                   // Any AI SDK LanguageModelV3 instance
++  languageModelSettings?: LanguageModelSettings;  // Applied to every agent LLM call
++  summaryLanguageModel?: LanguageModel;           // Optional separate model for summarization
++  summaryLanguageModelSettings?: LanguageModelSettings; // Settings for summary model only
++}
++```
++
++When `summaryLanguageModel` is not set, summarization uses `languageModel` + `languageModelSettings`. When it is set, `summaryLanguageModelSettings` is fully independent — no fallback from the main settings.
++
++```typescript
++// Cheap fast model for summarization, expensive model for agent work
++modelConfig: {
++  languageModel: anthropic('claude-opus-4-5'),
++  summaryLanguageModel: anthropic('claude-haiku-4-5'),
++  summaryLanguageModelSettings: { temperature: 0 },
++}
++```
++
+ **TeamMember / ManagerConfig:**
+ ```typescript
+ {
+@@ -288,11 +317,12 @@ const state = {
+ 
+ ```typescript
+ import { createAgentTeam } from '@itaylor/agentic-team';
++import { anthropic } from '@ai-sdk/anthropic';
+ 
+ const team = createAgentTeam({
+   teamId: 'feature-auth',
+   goal: 'Implement user authentication with login and signup',
+-  modelConfig: { provider: 'anthropic', model: 'claude-3-5-sonnet-20241022', apiKey: '...' },
++  modelConfig: { languageModel: anthropic('claude-opus-4-5') },
+   manager: {
+     id: 'Morgan#1',
+     role: 'manager',
+diff --git a/package-lock.json b/package-lock.json
+index 73f8689..21ccdd3 100644
+--- a/package-lock.json
++++ b/package-lock.json
+@@ -1,47 +1,33 @@
+ {
+   "name": "@itaylor/agentic-team",
+-  "version": "0.2.2",
++  "version": "0.3.1",
+   "lockfileVersion": 3,
+   "requires": true,
+   "packages": {
+     "": {
+       "name": "@itaylor/agentic-team",
+-      "version": "0.2.2",
++      "version": "0.3.1",
+       "license": "MIT",
+       "dependencies": {
+-        "@itaylor/agentic-loop": "^0.3.0",
++        "@itaylor/agentic-loop": "^0.4.0",
+         "zod": "^4.3.5"
+       },
+       "devDependencies": {
++        "@ai-sdk/openai": "^3.0.41",
+         "@types/node": "^22.10.2",
++        "ai-sdk-ollama": "^3.8.0",
+         "tsx": "^4.21.0",
+         "typescript": "^5.7.2"
+       }
+     },
+-    "node_modules/@ai-sdk/anthropic": {
+-      "version": "3.0.47",
+-      "resolved": "https://registry.npmjs.org/@ai-sdk/anthropic/-/anthropic-3.0.47.tgz",
+-      "integrity": "sha512-E6Z3i/xvxGDxRskMMbuX9+xDK4l5LesrP2O7YQ0CcbAkYP25qTo/kYGf/AsJrLkNIY23HeO/kheUWtG1XZllDA==",
+-      "license": "Apache-2.0",
+-      "dependencies": {
+-        "@ai-sdk/provider": "3.0.8",
+-        "@ai-sdk/provider-utils": "4.0.15"
+-      },
+-      "engines": {
+-        "node": ">=18"
+-      },
+-      "peerDependencies": {
+-        "zod": "^3.25.76 || ^4.1.8"
+-      }
+-    },
+     "node_modules/@ai-sdk/gateway": {
+-      "version": "3.0.55",
+-      "resolved": "https://registry.npmjs.org/@ai-sdk/gateway/-/gateway-3.0.55.tgz",
+-      "integrity": "sha512-7xMeTJnCjwRwXKVCiv4Ly4qzWvDuW3+W1WIV0X1EFu6W83d4mEhV9bFArto10MeTw40ewuDjrbrZd21mXKohkw==",
++      "version": "3.0.66",
++      "resolved": "https://registry.npmjs.org/@ai-sdk/gateway/-/gateway-3.0.66.tgz",
++      "integrity": "sha512-SIQ0YY0iMuv+07HLsZ+bB990zUJ6S4ujORAh+Jv1V2KGNn73qQKnGO0JBk+w+Res8YqOFSycwDoWcFlQrVxS4A==",
+       "license": "Apache-2.0",
+       "dependencies": {
+         "@ai-sdk/provider": "3.0.8",
+-        "@ai-sdk/provider-utils": "4.0.15",
++        "@ai-sdk/provider-utils": "4.0.19",
+         "@vercel/oidc": "3.1.0"
+       },
+       "engines": {
+@@ -52,13 +38,14 @@
+       }
+     },
+     "node_modules/@ai-sdk/openai": {
+-      "version": "3.0.34",
+-      "resolved": "https://registry.npmjs.org/@ai-sdk/openai/-/openai-3.0.34.tgz",
+-      "integrity": "sha512-rnSsjV7cqIUcYdHgTcXRvN+xn0+wv/DB/U1SCxCVOKDsD9xaNgDjQTuMeJ+dUTzpH4Gn+XS0dJQELCWVIFYQVg==",
++      "version": "3.0.41",
++      "resolved": "https://registry.npmjs.org/@ai-sdk/openai/-/openai-3.0.41.tgz",
++      "integrity": "sha512-IZ42A+FO+vuEQCVNqlnAPYQnnUpUfdJIwn1BEDOBywiEHa23fw7PahxVtlX9zm3/zMvTW4JKPzWyvAgDu+SQ2A==",
++      "dev": true,
+       "license": "Apache-2.0",
+       "dependencies": {
+         "@ai-sdk/provider": "3.0.8",
+-        "@ai-sdk/provider-utils": "4.0.15"
++        "@ai-sdk/provider-utils": "4.0.19"
+       },
+       "engines": {
+         "node": ">=18"
+@@ -80,9 +67,9 @@
+       }
+     },
+     "node_modules/@ai-sdk/provider-utils": {
+-      "version": "4.0.15",
+-      "resolved": "https://registry.npmjs.org/@ai-sdk/provider-utils/-/provider-utils-4.0.15.tgz",
+-      "integrity": "sha512-8XiKWbemmCbvNN0CLR9u3PQiet4gtEVIrX4zzLxnCj06AwsEDJwJVBbKrEI4t6qE8XRSIvU2irka0dcpziKW6w==",
++      "version": "4.0.19",
++      "resolved": "https://registry.npmjs.org/@ai-sdk/provider-utils/-/provider-utils-4.0.19.tgz",
++      "integrity": "sha512-3eG55CrSWCu2SXlqq2QCsFjo3+E7+Gmg7i/oRVoSZzIodTuDSfLb3MRje67xE9RFea73Zao7Lm4mADIfUETKGg==",
+       "license": "Apache-2.0",
+       "dependencies": {
+         "@ai-sdk/provider": "3.0.8",
+@@ -539,17 +526,13 @@
+       }
+     },
+     "node_modules/@itaylor/agentic-loop": {
+-      "version": "0.3.0",
+-      "resolved": "https://registry.npmjs.org/@itaylor/agentic-loop/-/agentic-loop-0.3.0.tgz",
+-      "integrity": "sha512-ctHw9HMvD5XNdcrzbrJUxsG1segi10u86jCB0eJIto2aJrXHGzMokfbVtpKBa5dOT4o7Byul1SCp95tF0llfWQ==",
++      "version": "0.4.0",
++      "resolved": "https://registry.npmjs.org/@itaylor/agentic-loop/-/agentic-loop-0.4.0.tgz",
++      "integrity": "sha512-DOt91ooor7Z61qX8iH60Sn+zGURRSFunyz+HDBAZRjTzw37vUQLtiu8RwG/ad8WXSuauMtrcHgiErgInyVGz3w==",
+       "license": "MIT",
+       "dependencies": {
+-        "@ai-sdk/anthropic": "^3.0.36",
+-        "@ai-sdk/openai": "^3.0.25",
+         "@ai-sdk/provider-utils": "^4.0.15",
+         "ai": "^6.0.0",
+-        "ai-sdk-ollama": "^3.0.0",
+-        "dotenv": "^17.2.3",
+         "zod": "^4.3.5"
+       }
+     },
+@@ -588,14 +571,14 @@
+       }
+     },
+     "node_modules/ai": {
+-      "version": "6.0.101",
+-      "resolved": "https://registry.npmjs.org/ai/-/ai-6.0.101.tgz",
+-      "integrity": "sha512-Ur/NgbgOp1rdhyDiKDk6EOpSgd1g5ADlbcD1cjQJtQsnmhEngz3Rf8nK5JetDh0vnbLy2aEBpaQeL+zvLRWuaA==",
++      "version": "6.0.116",
++      "resolved": "https://registry.npmjs.org/ai/-/ai-6.0.116.tgz",
++      "integrity": "sha512-7yM+cTmyRLeNIXwt4Vj+mrrJgVQ9RMIW5WO0ydoLoYkewIvsMcvUmqS4j2RJTUXaF1HphwmSKUMQ/HypNRGOmA==",
+       "license": "Apache-2.0",
+       "dependencies": {
+-        "@ai-sdk/gateway": "3.0.55",
++        "@ai-sdk/gateway": "3.0.66",
+         "@ai-sdk/provider": "3.0.8",
+-        "@ai-sdk/provider-utils": "4.0.15",
++        "@ai-sdk/provider-utils": "4.0.19",
+         "@opentelemetry/api": "1.9.0"
+       },
+       "engines": {
+@@ -609,6 +592,7 @@
+       "version": "3.8.0",
+       "resolved": "https://registry.npmjs.org/ai-sdk-ollama/-/ai-sdk-ollama-3.8.0.tgz",
+       "integrity": "sha512-Nlla8FpK8QFMNh9m8sPCZoNqnr+n+Ud0QTqpXNds4j/b/lbVZGaji13ZcRuuFvBwPwd4xnFkNrijJzi70Ih1Tg==",
++      "dev": true,
+       "license": "MIT",
+       "dependencies": {
+         "@ai-sdk/provider": "^3.0.8",
+@@ -623,18 +607,6 @@
+         "ai": "^6.0.89"
+       }
+     },
+-    "node_modules/dotenv": {
+-      "version": "17.3.1",
+-      "resolved": "https://registry.npmjs.org/dotenv/-/dotenv-17.3.1.tgz",
+-      "integrity": "sha512-IO8C/dzEb6O3F9/twg6ZLXz164a2fhTnEWb95H23Dm4OuN+92NmEAlTrupP9VW6Jm3sO26tQlqyvyi4CsnY9GA==",
+-      "license": "BSD-2-Clause",
+-      "engines": {
+-        "node": ">=12"
+-      },
+-      "funding": {
+-        "url": "https://dotenvx.com"
+-      }
+-    },
+     "node_modules/esbuild": {
+       "version": "0.27.3",
+       "resolved": "https://registry.npmjs.org/esbuild/-/esbuild-0.27.3.tgz",
+@@ -724,6 +696,7 @@
+       "version": "3.13.2",
+       "resolved": "https://registry.npmjs.org/jsonrepair/-/jsonrepair-3.13.2.tgz",
+       "integrity": "sha512-Leuly0nbM4R+S5SVJk3VHfw1oxnlEK9KygdZvfUtEtTawNDyzB4qa1xWTmFt1aeoA7sXZkVTRuIixJ8bAvqVUg==",
++      "dev": true,
+       "license": "ISC",
+       "bin": {
+         "jsonrepair": "bin/cli.js"
+@@ -733,6 +706,7 @@
+       "version": "0.6.3",
+       "resolved": "https://registry.npmjs.org/ollama/-/ollama-0.6.3.tgz",
+       "integrity": "sha512-KEWEhIqE5wtfzEIZbDCLH51VFZ6Z3ZSa6sIOg/E/tBV8S51flyqBOXi+bRxlOYKDf8i327zG9eSTb8IJxvm3Zg==",
++      "dev": true,
+       "license": "MIT",
+       "dependencies": {
+         "whatwg-fetch": "^3.6.20"
+@@ -793,6 +767,7 @@
+       "version": "3.6.20",
+       "resolved": "https://registry.npmjs.org/whatwg-fetch/-/whatwg-fetch-3.6.20.tgz",
+       "integrity": "sha512-EqhiFU6daOA8kpjOWTL0olhVOF3i7OrFzSYiGsEMB8GcXS+RrzauAERX65xMeNWVqxA6HXH2m69Z9LaKKdisfg==",
++      "dev": true,
+       "license": "MIT"
+     },
+     "node_modules/zod": {
+diff --git a/package.json b/package.json
+index 7a197b9..4063c1b 100644
+--- a/package.json
++++ b/package.json
+@@ -1,6 +1,6 @@
+ {
+   "name": "@itaylor/agentic-team",
+-  "version": "0.2.2",
++  "version": "0.3.1",
+   "description": "A library for coordinating teams of AI agents working together toward a goal",
+   "type": "module",
+   "main": "dist/index.js",
+@@ -33,11 +33,13 @@
+   "author": "ian.b.taylor@gmail.com",
+   "license": "MIT",
+   "dependencies": {
+-    "@itaylor/agentic-loop": "^0.3.0",
++    "@itaylor/agentic-loop": "^0.4.0",
+     "zod": "^4.3.5"
+   },
+   "devDependencies": {
++    "@ai-sdk/openai": "^3.0.41",
+     "@types/node": "^22.10.2",
++    "ai-sdk-ollama": "^3.8.0",
+     "tsx": "^4.21.0",
+     "typescript": "^5.7.2"
+   }
+diff --git a/src/agent-team.ts b/src/agent-team.ts
+index 152d129..17375df 100644
+--- a/src/agent-team.ts
++++ b/src/agent-team.ts
+@@ -96,46 +96,81 @@ export function createAgentTeam(config: AgentTeamConfig): AgentTeam {
+     const isManager = agentId === config.manager.id;
+ 
+     const tools: Record<string, Tool> = {
+-      ask: {
+-        description:
+-          "Ask another team member or external entity a question. Your session will pause until they reply.",
+-        inputSchema: z.object({
+-          to: z
+-            .string()
+-            .describe(
+-              "Who to ask (agent ID like 'Bailey#1' or 'BigBoss' for external)",
+-            ),
+-          question: z.string().describe("Your question"),
+-        }),
+-        execute: async (args: { to: string; question: string }) => {
+-          const messageId = config.generateMessageId
+-            ? config.generateMessageId(state.messages)
+-            : generateMessageId(state.messages);
+-          const message: TeamMessage = {
+-            id: messageId,
+-            from: agentId,
+-            to: args.to,
+-            type: "ask",
+-            content: args.question,
+-            status: "pending",
+-            createdAt: new Date().toISOString(),
+-          };
++      ask: isManager
++        ? {
++            description:
++              "Ask an external entity or another team member a question. Your session will pause until they reply.",
++            inputSchema: z.object({
++              to: z
++                .string()
++                .describe(
++                  "Who to ask (either anagent ID like 'Bailey#1' or the name of the external entity)",
++                ),
++              question: z.string().describe("Your question"),
++            }),
++            execute: async (args: { to: string; question: string }) => {
++              const messageId = config.generateMessageId
++                ? config.generateMessageId(state.messages)
++                : generateMessageId(state.messages);
++              const message: TeamMessage = {
++                id: messageId,
++                from: agentId,
++                to: args.to,
++                type: "ask",
++                content: args.question,
++                status: "pending",
++                createdAt: new Date().toISOString(),
++              };
+ 
+-          state.messages.push(message);
+-          await config.callbacks?.onMessageSent?.(message);
++              state.messages.push(message);
++              await config.callbacks?.onMessageSent?.(message);
+ 
+-          logger.info(
+-            `Agent ${agentId} asked ${args.to}: ${args.question.substring(0, 50)}...`,
+-          );
++              logger.info(
++                `Agent ${agentId} asked ${args.to}: ${args.question.substring(0, 50)}...`,
++              );
+ 
+-          // Return suspension signal
+-          return {
+-            __suspend__: true,
+-            reason: "waiting_for_reply",
+-            data: { messageId, to: args.to },
+-          };
+-        },
+-      },
++              return {
++                __suspend__: true,
++                reason: "waiting_for_reply",
++                data: { messageId, to: args.to },
++              };
++            },
++          }
++        : {
++            description:
++              "Ask your manager a question. Your session will pause until they reply. All questions must go through your manager — they will escalate to external parties if needed.",
++            inputSchema: z.object({
++              question: z.string().describe("Your question for the manager"),
++            }),
++            execute: async (args: { question: string }) => {
++              const managerId = config.manager.id;
++              const messageId = config.generateMessageId
++                ? config.generateMessageId(state.messages)
++                : generateMessageId(state.messages);
++              const message: TeamMessage = {
++                id: messageId,
++                from: agentId,
++                to: managerId,
++                type: "ask",
++                content: args.question,
++                status: "pending",
++                createdAt: new Date().toISOString(),
++              };
++
++              state.messages.push(message);
++              await config.callbacks?.onMessageSent?.(message);
++
++              logger.info(
++                `Agent ${agentId} asked manager ${managerId}: ${args.question.substring(0, 50)}...`,
++              );
++
++              return {
++                __suspend__: true,
++                reason: "waiting_for_reply",
++                data: { messageId, to: managerId },
++              };
++            },
++          },
+ 
+       tell: {
+         description:
+@@ -162,7 +197,7 @@ export function createAgentTeam(config: AgentTeamConfig): AgentTeam {
+             to: args.to,
+             type: "tell",
+             content: args.message,
+-            status: "delivered",
++            status: "pending",
+             createdAt: new Date().toISOString(),
+             inReplyTo: args.inReplyTo,
+           };
+@@ -212,7 +247,8 @@ export function createAgentTeam(config: AgentTeamConfig): AgentTeam {
+               askerState.status = askerState.currentTask ? "working" : "idle";
+               askerState.blockedOn = undefined;
+ 
+-              // Add the reply to their conversation history so they see it when resumed
++              // Deliver immediately into conversation history — agent is mid-session
++              message.status = "delivered";
+               askerState.conversationHistory.push({
+                 role: "user",
+                 content: `Reply to your question from ${agentId}:\n\n${args.message}`,
+@@ -223,6 +259,8 @@ export function createAgentTeam(config: AgentTeamConfig): AgentTeam {
+                 `Agent ${originalAsk.from} unblocked by reply from ${agentId} to ${originalAsk.id}`,
+               );
+             }
++            // If originalAsk exists but agent isn't currently blocked (race condition or
++            // already resumed), still mark the tell as pending so it gets injected on next run
+           }
+ 
+           await config.callbacks?.onMessageSent?.(message);
+@@ -454,16 +492,30 @@ export function createAgentTeam(config: AgentTeamConfig): AgentTeam {
+ You coordinate the team to achieve this goal by breaking it down into tasks and delegating to team members.
+ 
+ ## Workflow
+-1. Break the goal down into specific, actionable tasks
+-2. Assign tasks to team members using \`assign_task\`
++1. If the goal explicitly requires input from an external party before work can begin (e.g. "ask BigBoss for X"), gather that first using \`ask\`. Otherwise, proceed directly to assigning tasks — do not ask for clarification that isn't called for.
++2. Break the goal into specific, actionable tasks and assign them using \`assign_task\`
+ 3. After assigning initial work, call \`wait_for_task_completions\` to pause until those tasks complete
+ 4. Review results and assign follow-up tasks if needed
+ 5. When the goal is fully achieved, call \`task_complete\` with a comprehensive summary
+ 
++## Task Assignment
++- Only assign a task when you have all the information the agent needs to execute it. Do not assign tasks that depend on answers you haven't received yet.
++- Write briefs that are complete and self-contained. The agent will only see the brief — not the overall goal, not your conversation history, not any external replies you have received. Include everything they need directly in the brief.
++- Never instruct an agent to contact external parties or ask BigBoss for something. You are the sole external contact. If you need information from outside, get it yourself first, then include it in the brief.
++
++## Communication
++- You are the sole point of contact for external entities. Team members cannot ask external parties directly — their questions always route to you.
++- When a team member asks you a question, you MUST have the actual answer before replying. Either answer from your own knowledge, or use \`ask\` to get the answer from an external party first — your session will suspend until the reply arrives. Only then reply to the team member using \`tell\` with the real answer.
++- NEVER reply to a team member with a placeholder, a promise to follow up, or a fallback suggestion. Wait until you have the answer, then reply with it.
++
++## Completing the Goal
++- Only call \`task_complete\` when the goal is genuinely and fully achieved — all required work is done and deliverables exist.
++- Do not call \`task_complete\` merely because you have finished coordinating or assigning tasks. The goal is complete when the *results* are in hand, not when the plan is in motion.
++
+ ## Your Team
+ ${teamList}
+ 
+-Begin by analyzing the goal and assigning tasks to your team.`);
++Begin by analyzing the goal. If the goal explicitly requires external input before work can begin, gather it first using \`ask\`. Otherwise, assign tasks to your team immediately.`);
+ 
+       return parts.join("\n");
+     }
+@@ -482,7 +534,7 @@ Begin by analyzing the goal and assigning tasks to your team.`);
+           `\n## Task: ${task.title}\nTask ID: ${task.id}\n\n${task.brief}`,
+         );
+         parts.push(
+-          `\nWhen you complete your task, call \`task_complete\` with a summary of what you accomplished.\nIf you need clarification or help, use the \`ask\` tool.`,
++          `\nWhen you complete your task, call \`task_complete\` with a summary of what you accomplished.\nIf you need clarification or help, use the \`ask\` tool — your question will go to your manager, who will answer it or escalate it externally.`,
+         );
+       }
+ 
+@@ -499,6 +551,8 @@ Begin by analyzing the goal and assigning tasks to your team.`);
+           } else {
+             parts.push(`\n${msg.content}\n`);
+           }
++          msg.status = "delivered";
++          config.callbacks?.onMessageDelivered?.(msg);
+         }
+       }
+ 
+@@ -519,6 +573,8 @@ Begin by analyzing the goal and assigning tasks to your team.`);
+         } else {
+           parts.push(`\n${msg.content}\n`);
+         }
++        msg.status = "delivered";
++        config.callbacks?.onMessageDelivered?.(msg);
+       }
+     }
+ 
+@@ -703,23 +759,23 @@ Begin by analyzing the goal and assigning tasks to your team.`);
+         iterations++;
+         logger.info(`\n=== Iteration ${iterations} ===`);
+ 
+-        // Check for blocked agents (waiting for external input)
++        // Check if the manager is blocked on an external entity — only the manager
++        // can ask externally, so this is the only case that requires external input.
+         const blocked = getBlockedAgents();
+         if (blocked.length > 0) {
+-          const externalBlocked = blocked.filter((b) => {
++          const managerBlock = blocked.find((b) => {
++            if (b.agentId !== config.manager.id) return false;
+             const msg = state.messages.find((m) => m.id === b.messageId);
+-            return (
+-              msg && (msg.to === "BigBoss" || !state.agentStates.has(msg.to))
+-            );
++            return msg && !state.agentStates.has(msg.to);
+           });
+ 
+-          if (externalBlocked.length > 0) {
++          if (managerBlock) {
+             logger.info(
+-              `Agents blocked on external input: ${externalBlocked.map((b) => b.agentId).join(", ")}`,
++              `Manager blocked on external input: ${managerBlock.agentId} waiting on ${managerBlock.messageId}`,
+             );
+             return {
+               complete: false,
+-              blockedAgents: externalBlocked,
++              blockedAgents: [managerBlock],
+               iterations,
+             };
+           }
+@@ -781,12 +837,33 @@ Begin by analyzing the goal and assigning tasks to your team.`);
+         for (const work of workItems) {
+           if (shouldStop) break;
+           logger.info(`Running ${work.agentId} on task ${work.taskId}...`);
+-          await runAgent(work.agentId);
++          const workerResult = await runAgent(work.agentId);
+ 
+           // Check if goal completed
+           if (state.goalComplete) {
+             break;
+           }
++
++          // If the worker suspended waiting for the manager, wake the manager
++          // immediately so it can handle the question before the next iteration.
++          if (
++            workerResult.suspended &&
++            workerResult.suspendInfo?.reason === "waiting_for_reply"
++          ) {
++            const blockedMsgId = workerResult.suspendInfo.data?.messageId;
++            const blockedMsg = blockedMsgId
++              ? state.messages.find((m) => m.id === blockedMsgId)
++              : undefined;
++            if (blockedMsg && blockedMsg.to === config.manager.id) {
++              const managerState = state.agentStates.get(config.manager.id);
++              if (managerState && managerState.status !== "blocked") {
++                logger.info(
++                  `Worker ${work.agentId} asked manager a question — waking manager to handle it...`,
++                );
++                await runAgent(config.manager.id);
++              }
++            }
++          }
+         }
+ 
+         // After agents complete tasks, run manager to process notifications
+diff --git a/test/agent-team.integration.test.ts b/test/agent-team.integration.test.ts
+index 82baafe..3336d02 100644
+--- a/test/agent-team.integration.test.ts
++++ b/test/agent-team.integration.test.ts
+@@ -11,19 +11,21 @@ import type {
+   Logger,
+ } from "../src/types.js";
+ import { createTestFileLogger } from "./test-helpers.js";
++import { createOpenAI } from "@ai-sdk/openai";
++import { ollama } from "ai-sdk-ollama";
+ 
+ // Test configuration - uses OpenAI in CI (when OPENAI_API_KEY is set), Ollama locally
+ const TEST_MODEL_CONFIG: ModelConfig = process.env.OPENAI_API_KEY
+   ? {
+-      provider: "openai",
+-      model: "gpt-5-nano",
+-      apiKey: process.env.OPENAI_API_KEY,
+-      providerOptions: { openai: { reasoningEffort: "minimal" } },
++      languageModel: createOpenAI({ apiKey: process.env.OPENAI_API_KEY })(
++        "gpt-5-mini",
++      ),
++      languageModelSettings: {
++        providerOptions: { openai: { reasoningEffort: "minimal" } },
++      },
+     }
+   : {
+-      provider: "ollama",
+-      model: "gpt-oss:20b-128k",
+-      baseURL: process.env.OLLAMA_BASE_URL || "http://127.0.0.1:11434",
++      languageModel: ollama(process.env.OLLAMA_MODEL || "gpt-oss:20b-128k"),
+     };
+ 
+ const FAST_MAX_TURNS = 15;
+@@ -247,7 +249,7 @@ describe("Agent Team Integration Tests", () => {
+       const team = createAgentTeam({
+         teamId: "test-bigboss",
+         logger,
+-        goal: "Ask bigboss for a topic for a poem, then have the writer write a short poem on the topic",
++        goal: "Ask BigBoss for a topic for a poem. Once you have the topic from BigBoss, assign the writing to Writer#1 who will write a short poem on that topic.",
+         modelConfig: TEST_MODEL_CONFIG,
+         manager: {
+           id: "Manager#1",
+@@ -281,6 +283,11 @@ describe("Agent Team Integration Tests", () => {
+ 
+       const blockedOnBigBoss = result1.blockedAgents[0];
+       assert.ok(blockedOnBigBoss, "Should have a blocked agent");
++      assert.strictEqual(
++        blockedOnBigBoss.agentId,
++        "Manager#1",
++        "It should be the manager blocked on BigBoss, not a worker",
++      );
+       assert.ok(
+         blockedEvents.length > 0,
+         "onAgentBlocked callback should have fired",
+@@ -673,11 +680,14 @@ describe("Agent Team Integration Tests", () => {
+     it("should resume a team from previously saved state", async () => {
+       const { logger, log } = createTestFileLogger("resume-from-state");
+       const tasksCompleted: string[] = [];
++      const tasksActivated: string[] = [];
+ 
+       const goal =
+-        "Ask BigBoss for a topic, then have the writer write three sentences about that topic.";
++        "Have Writer#1 write three sentences about renewable energy.";
+ 
+-      // Phase 1: Start a team that will block on BigBoss
++      // Phase 1: Start a team and stop it as soon as the first task is activated
++      // (manager has assigned work and the worker has started — good mid-run pause point)
++      let team1StopCalled = false;
+       const team1 = createAgentTeam({
+         teamId: "test-resume",
+         logger,
+@@ -695,15 +705,33 @@ describe("Agent Team Integration Tests", () => {
+         ],
+         maxTurnsPerSession: FAST_MAX_TURNS,
+         callbacks: {
++          onTaskActivated: (task) => {
++            tasksActivated.push(task.id);
++            log(
++              `📋 Task activated: ${task.id} — stopping team to capture state`,
++            );
++            if (!team1StopCalled) {
++              team1StopCalled = true;
++              // Trigger stop asynchronously so the current callback returns first
++              setImmediate(() => team1.stop());
++            }
++          },
+           onTaskCompleted: (task) => {
+             tasksCompleted.push(task.id);
+           },
+         },
+       });
+ 
++      // run() will return early once stop() is called
+       const result1 = await team1.run();
+-      assert.ok(!result1.complete, "Phase 1 should block on BigBoss");
+-      assert.ok(result1.blockedAgents.length > 0, "Should have blocked agents");
++      assert.ok(
++        !result1.complete,
++        "Phase 1 should be stopped before completion",
++      );
++      assert.ok(
++        tasksActivated.length > 0,
++        "At least one task should have been activated before stop",
++      );
+ 
+       // Capture state (simulate serialization roundtrip)
+       const stoppedState = await team1.stop();
+@@ -717,7 +745,11 @@ describe("Agent Team Integration Tests", () => {
+         agentStates: new Map(deserialized.agentStates),
+       };
+ 
+-      // Phase 2: Create a NEW team instance from saved state
++      log(
++        `Serialized state has ${resumeState.tasks.length} task(s), goalComplete=${resumeState.goalComplete}`,
++      );
++
++      // Phase 2: Create a NEW team instance from saved state and run to completion
+       const team2 = createAgentTeam({
+         teamId: "test-resume",
+         logger,
+@@ -742,10 +774,6 @@ describe("Agent Team Integration Tests", () => {
+         },
+       });
+ 
+-      // Deliver the BigBoss reply on the new instance
+-      const blockedMessageId = result1.blockedAgents[0].messageId;
+-      team2.deliverMessageReply(blockedMessageId, "The topic is IPA beers.");
+-
+       // Run the resumed team to completion
+       const result2 = await team2.run();
+       assert.ok(result2.complete, "Resumed team should complete the goal");

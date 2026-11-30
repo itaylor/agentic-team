@@ -10,23 +10,17 @@ import type {
   AgentTeamState,
   Logger,
 } from "../src/types.js";
-import { createTestFileLogger } from "./test-helpers.js";
-import { createOpenAI } from "@ai-sdk/openai";
-import { ollama } from "ai-sdk-ollama";
+import {
+  createTestFileLogger,
+  getTestModelConfig,
+  withMaxOutputTokens,
+} from "./test-helpers.js";
 
-// Test configuration - uses OpenAI in CI (when OPENAI_API_KEY is set), Ollama locally
-const TEST_MODEL_CONFIG: ModelConfig = process.env.OPENAI_API_KEY
-  ? {
-      languageModel: createOpenAI({ apiKey: process.env.OPENAI_API_KEY })(
-        "gpt-5-mini",
-      ),
-      languageModelSettings: {
-        providerOptions: { openai: { reasoningEffort: "minimal" } },
-      },
-    }
-  : {
-      languageModel: ollama(process.env.OLLAMA_MODEL || "gpt-oss:20b-128k"),
-    };
+// Live LLM: AI_BASE_URL/AI_MODEL (OpenAI-compatible), OPENAI_API_KEY (gpt-6-luna), or Ollama.
+const TEST_MODEL_CONFIG: ModelConfig = getTestModelConfig();
+// Workers write open-ended text; cap their output so a run can't balloon.
+const WRITER_MODEL_CONFIG: ModelConfig = withMaxOutputTokens(TEST_MODEL_CONFIG, 4000);
+console.log(`[agent-team integration] model: ${getTestModelConfig().label}`);
 
 const FAST_MAX_TURNS = 15;
 
@@ -49,6 +43,7 @@ describe("Agent Team Integration Tests", () => {
           {
             id: "Writer#1",
             role: "writer",
+            modelConfig: WRITER_MODEL_CONFIG,
           },
         ],
         maxTurnsPerSession: FAST_MAX_TURNS,
@@ -123,10 +118,12 @@ describe("Agent Team Integration Tests", () => {
           {
             id: "Poet#1",
             role: "poet",
+            modelConfig: WRITER_MODEL_CONFIG,
           },
           {
             id: "Poet#2",
             role: "poet",
+            modelConfig: WRITER_MODEL_CONFIG,
           },
         ],
         maxTurnsPerSession: FAST_MAX_TURNS,
@@ -185,6 +182,7 @@ describe("Agent Team Integration Tests", () => {
           {
             id: "Writer#1",
             role: "writer",
+            modelConfig: WRITER_MODEL_CONFIG,
           },
         ],
         maxTurnsPerSession: FAST_MAX_TURNS,
@@ -259,6 +257,7 @@ describe("Agent Team Integration Tests", () => {
           {
             id: "Writer#1",
             role: "writer",
+            modelConfig: WRITER_MODEL_CONFIG,
           },
         ],
         maxTurnsPerSession: FAST_MAX_TURNS,
@@ -299,7 +298,7 @@ describe("Agent Team Integration Tests", () => {
 
       // Deliver reply from BigBoss
       log("\n=== Delivering BigBoss reply ===");
-      team.deliverMessageReply(
+      await team.deliverMessageReply(
         blockedOnBigBoss.messageId,
         "Write a poem about boredom",
       );
@@ -340,6 +339,7 @@ describe("Agent Team Integration Tests", () => {
           {
             id: "Writer#1",
             role: "writer",
+            modelConfig: WRITER_MODEL_CONFIG,
           },
         ],
         maxTurnsPerSession: FAST_MAX_TURNS,
@@ -477,6 +477,7 @@ describe("Agent Team Integration Tests", () => {
           {
             id: "Writer#1",
             role: "writer",
+            modelConfig: WRITER_MODEL_CONFIG,
           },
         ],
         maxTurnsPerSession: FAST_MAX_TURNS,
@@ -537,7 +538,7 @@ describe("Agent Team Integration Tests", () => {
   });
 
   describe("deliverMessageReply", () => {
-    it("should return undefined and log error for non-existent message ID", async () => {
+    it("should resolve to false and log error for non-existent message ID", async () => {
       const { logger, log } = createTestFileLogger("deliver-reply-bad-id");
 
       const team = createAgentTeam({
@@ -553,12 +554,17 @@ describe("Agent Team Integration Tests", () => {
           {
             id: "Worker#1",
             role: "worker",
+            modelConfig: WRITER_MODEL_CONFIG,
           },
         ],
       });
 
       // Delivering a reply to a non-existent message should not throw
-      team.deliverMessageReply("M-9999", "This reply goes nowhere");
+      const delivered = await team.deliverMessageReply(
+        "M-9999",
+        "This reply goes nowhere",
+      );
+      assert.strictEqual(delivered, false);
 
       // No crash = success
       log("✨ deliverMessageReply with bad ID test passed");
@@ -598,7 +604,7 @@ describe("Agent Team Integration Tests", () => {
       const blocked = result1.blockedAgents[0];
 
       // Deliver reply
-      team.deliverMessageReply(blocked.messageId, "Make the logo blue.");
+      await team.deliverMessageReply(blocked.messageId, "Make the logo blue.");
 
       assert.ok(
         unblockedAgents.includes("Manager#1"),
@@ -633,6 +639,7 @@ describe("Agent Team Integration Tests", () => {
           {
             id: "Writer#1",
             role: "writer",
+            modelConfig: WRITER_MODEL_CONFIG,
           },
         ],
         maxTurnsPerSession: FAST_MAX_TURNS,
@@ -643,9 +650,18 @@ describe("Agent Team Integration Tests", () => {
 
       // Give it a moment to start, then stop
       await new Promise((resolve) => setTimeout(resolve, 2000));
+      const stopStarted = Date.now();
       const stoppedState = await team.stop();
+      const stopMs = Date.now() - stopStarted;
 
       const result = await runPromise;
+      log(`stop() resolved after ${stopMs}ms; stopped=${result.stopped}`);
+
+      // stop() aborts in-flight LLM calls, so it must not wait for a turn to finish
+      assert.ok(stopMs < 10_000, `stop() should resolve promptly, took ${stopMs}ms`);
+      if (!result.complete) {
+        assert.strictEqual(result.stopped, true, "Result should report the stop");
+      }
 
       // The run should have ended (either completed fast or was stopped)
       assert.ok(
@@ -701,6 +717,7 @@ describe("Agent Team Integration Tests", () => {
           {
             id: "Writer#1",
             role: "writer",
+            modelConfig: WRITER_MODEL_CONFIG,
           },
         ],
         maxTurnsPerSession: FAST_MAX_TURNS,
@@ -763,6 +780,7 @@ describe("Agent Team Integration Tests", () => {
           {
             id: "Writer#1",
             role: "writer",
+            modelConfig: WRITER_MODEL_CONFIG,
           },
         ],
         maxTurnsPerSession: FAST_MAX_TURNS,
@@ -842,6 +860,7 @@ describe("Agent Team Integration Tests", () => {
           {
             id: "Writer#1",
             role: "writer",
+            modelConfig: WRITER_MODEL_CONFIG,
           },
         ],
         maxTurnsPerSession: FAST_MAX_TURNS,

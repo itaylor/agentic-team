@@ -1,11 +1,11 @@
 // Agent team coordinator - manages a team of agents working toward a goal
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import { runAgentSession } from "@itaylor/agentic-loop";
 import type {
   AgentSession,
   SessionSuspendInfo,
   SessionCallbacks,
-  Message as LoopMessage,
 } from "@itaylor/agentic-loop";
 import type { Tool } from "ai";
 import { z } from "zod";
@@ -13,15 +13,20 @@ import type {
   AgentTeam,
   AgentTeamConfig,
   AgentTeamState,
-  AgentState,
   AgentRunResult,
   Task,
+  TeamCallbacks,
   TeamMessage,
-  WorkItem,
+  TeamRunResult,
+  TeamUsage,
   Message,
   Logger,
-  ModelConfig,
+  UsageTotals,
+  UsageInfo,
 } from "./types.js";
+
+const DEFAULT_MAX_AGENT_RUNS = 100;
+const DEFAULT_MAX_CONSECUTIVE_FAILURES = 3;
 
 /**
  * Default logger implementation
@@ -54,11 +59,69 @@ function generateMessageId(existingMessages: TeamMessage[]): string {
   return `M-${String(maxId + 1).padStart(4, "0")}`;
 }
 
+// ---- Usage helpers ----------------------------------------------------------
+
+const USAGE_KEYS = [
+  "inputTokens",
+  "outputTokens",
+  "totalTokens",
+  "cachedInputTokens",
+  "cacheWriteInputTokens",
+  "reasoningTokens",
+  "llmCalls",
+  "turns",
+  "summarizations",
+] as const satisfies ReadonlyArray<keyof UsageTotals>;
+
+function emptyUsage(): UsageTotals {
+  return {
+    inputTokens: 0,
+    outputTokens: 0,
+    totalTokens: 0,
+    cachedInputTokens: 0,
+    cacheWriteInputTokens: 0,
+    reasoningTokens: 0,
+    llmCalls: 0,
+    turns: 0,
+    summarizations: 0,
+  };
+}
+
+function addUsage(target: UsageTotals, delta: UsageTotals): void {
+  for (const k of USAGE_KEYS) target[k] += delta[k] ?? 0;
+}
+
+function diffUsage(a: UsageTotals, b: UsageTotals): UsageTotals {
+  const out = emptyUsage();
+  for (const k of USAGE_KEYS) out[k] = (a[k] ?? 0) - (b[k] ?? 0);
+  return out;
+}
+
+/** True if the history ends with the result of a wait_for_task_completions call. */
+function historyEndsWithWait(history: Message[]): boolean {
+  const last = history[history.length - 1];
+  if (!last || last.role !== "tool" || !Array.isArray(last.content)) return false;
+  return last.content.some(
+    (part: any) => part?.toolName === "wait_for_task_completions",
+  );
+}
+
+/** Bookkeeping for one live agent session. In memory only, never persisted. */
+interface LiveEntry {
+  session?: AgentSession;
+  done: Promise<void>;
+  /** Injected (or initial) user messages -> the team messages they carry, until confirmed in history */
+  inFlight: Map<Message, TeamMessage[]>;
+  /** Usage totals of this session already added to the team totals */
+  lastUsage: UsageTotals;
+}
+
 /**
  * Create an agent team coordinator
  */
 export function createAgentTeam(config: AgentTeamConfig): AgentTeam {
   const logger = config.logger || defaultLogger;
+  const managerId = config.manager.id;
 
   // Initialize state
   const state: AgentTeamState = config.resumeFrom || {
@@ -68,32 +131,315 @@ export function createAgentTeam(config: AgentTeamConfig): AgentTeam {
     goalComplete: false,
   };
 
-  // Initialize agent states if not resuming
-  if (!config.resumeFrom) {
-    // Manager state
-    state.agentStates.set(config.manager.id, {
-      id: config.manager.id,
-      role: "manager",
-      status: "idle",
-      conversationHistory: [],
-    });
-
-    // Team member states
-    for (const member of config.team) {
+  // Make sure every configured agent has a state entry (also when resuming a
+  // state saved before a team member was added).
+  for (const member of [config.manager, ...config.team]) {
+    if (!state.agentStates.has(member.id)) {
       state.agentStates.set(member.id, {
         id: member.id,
-        role: member.role,
+        role: member.id === managerId ? "manager" : member.role,
         status: "idle",
         conversationHistory: [],
       });
     }
   }
 
+  const nextMessageId = () =>
+    config.generateMessageId
+      ? config.generateMessageId(state.messages)
+      : generateMessageId(state.messages);
+  const nextTaskId = () =>
+    config.generateTaskId
+      ? config.generateTaskId(state.tasks)
+      : generateTaskId(state.tasks);
+
+  // ---- Callback serialization ------------------------------------------------
+  // All consumer callbacks go through one promise chain so that, even with N
+  // agent sessions running concurrently, consumers observe a total order and
+  // never see two callbacks overlapping (e.g. read-modify-write persistence).
+  // Callbacks run inside `callbackContext` so that stop()/deliverMessageReply()
+  // called from a callback don't wait on the chain they are part of (deadlock).
+  type CallbackName = keyof TeamCallbacks;
+  const callbackContext = new AsyncLocalStorage<boolean>();
+  const inCallback = () => callbackContext.getStore() === true;
+  let callbackChain: Promise<void> = Promise.resolve();
+
+  function enqueue(name: string, run: () => unknown): Promise<void> {
+    callbackChain = callbackChain
+      .then(() => callbackContext.run(true, run))
+      .then(
+        () => undefined,
+        (err) => logger.error(`Callback ${name} threw:`, err),
+      );
+    return callbackChain;
+  }
+
+  function emit(name: CallbackName, ...args: any[]): Promise<void> {
+    // Every emit follows a state mutation; let the scheduler re-scan.
+    wake();
+    const fn = config.callbacks?.[name] as
+      | ((...a: any[]) => void | Promise<void>)
+      | undefined;
+    if (!fn) return callbackChain;
+    return enqueue(name, () => fn(...args));
+  }
+
+  let stateChangeQueued = false;
+  function emitStateChange(): Promise<void> {
+    wake();
+    const fn = config.callbacks?.onStateChange;
+    if (!fn || stateChangeQueued) return callbackChain;
+    stateChangeQueued = true;
+    return enqueue("onStateChange", () => {
+      stateChangeQueued = false;
+      return fn(state);
+    });
+  }
+
+  /** Await a callback promise unless we are inside a callback (would deadlock). */
+  async function settle(p: Promise<unknown>): Promise<void> {
+    if (!inCallback()) await p;
+  }
+
+  // ---- Scheduler state (in memory only; never persisted) ---------------------
+  // Scheduler wake-up: any state change that could make an agent runnable calls
+  // wake(); the run loop awaits the next wake or session completion. No timers.
+  let wakeResolver: (() => void) | undefined;
+  function wake(): void {
+    const r = wakeResolver;
+    wakeResolver = undefined;
+    r?.();
+  }
+
+  /** agentId -> live session. At most one session per agent. */
+  const running = new Map<string, LiveEntry>();
+  /** IDs of messages handed to a session but not yet confirmed in its history */
+  const inFlightIds = new Set<string>();
+  /** Manager suspended via wait_for_task_completions (not a message block) */
+  let managerWaiting = historyEndsWithWait(
+    state.agentStates.get(managerId)!.conversationHistory,
+  );
+  /** Manager must run again (first run, nudge, or last session hit max_turns/error) */
+  let managerNeedsRun = false;
+  const consecutiveFailures = new Map<string, number>();
+  const parked = new Set<string>();
+  let shouldStop = false;
+  let runActive = false;
+  let runPromise: Promise<TeamRunResult> | undefined;
+  let runAbort: AbortController | undefined;
+  let runUsage = emptyUsage();
+
+  // ---- Messaging ---------------------------------------------------------------
+
+  function isAgent(id: string): boolean {
+    return state.agentStates.has(id);
+  }
+
+  /** Pending messages for an agent that are not already on their way into a session */
+  function pendingFor(agentId: string): TeamMessage[] {
+    return state.messages.filter(
+      (m) =>
+        m.to === agentId && m.status === "pending" && !inFlightIds.has(m.id),
+    );
+  }
+
+  function hasReply(askId: string): boolean {
+    return state.messages.some(
+      (m) => m.type === "tell" && m.inReplyTo === askId,
+    );
+  }
+
+  function managerStatusText(live: boolean): string {
+    const incomplete = state.tasks.filter(
+      (t) => t.status === "active" || t.status === "queued",
+    );
+    const completed = state.tasks.filter((t) => t.status === "completed");
+    const parts: string[] = [];
+    if (incomplete.length > 0) {
+      parts.push(`\n## Current Task Status`);
+      parts.push(
+        `Completed: ${completed.length}, Remaining: ${incomplete.length}`,
+      );
+      parts.push(
+        `Remaining: ${incomplete
+          .map(
+            (t) =>
+              `${t.id} "${t.title}" (${t.status}, ${t.assignee}${parked.has(t.assignee) ? " - OFFLINE" : ""})`,
+          )
+          .join(", ")}`,
+      );
+      parts.push(
+        live
+          ? `\nWhen you have finished what you are doing, call wait_for_task_completions to wait for the remaining tasks.`
+          : `\nYou MUST call wait_for_task_completions now to continue waiting for the remaining tasks.`,
+      );
+    } else if (completed.length > 0) {
+      parts.push(`\n## All Tasks Complete`);
+      parts.push(`All ${completed.length} tasks are finished.`);
+      parts.push(
+        `\nReview the results above and call task_complete with a summary to finalize the goal.`,
+      );
+    }
+    return parts.join("\n");
+  }
+
+  /** Render team messages as one user message for the recipient's conversation */
+  function formatMessages(
+    agentId: string,
+    msgs: TeamMessage[],
+    live: boolean,
+  ): string {
+    const parts: string[] = ["# New Messages"];
+    for (const msg of msgs) {
+      const ask = msg.inReplyTo
+        ? state.messages.find((m) => m.id === msg.inReplyTo)
+        : undefined;
+      if (msg.type === "ask") {
+        parts.push(
+          `\nFrom ${msg.from} (message ${msg.id}):\n**Question:** ${msg.content}\nPlease reply using the tell tool with to="${msg.from}" and inReplyTo="${msg.id}".`,
+        );
+      } else if (ask && ask.type === "ask" && ask.from === agentId) {
+        parts.push(
+          `\nReply from ${msg.from} to your question (message ${ask.id}):\n${msg.content}`,
+        );
+      } else {
+        parts.push(`\nFrom ${msg.from}:\n${msg.content}`);
+      }
+    }
+    if (agentId === managerId) {
+      const status = managerStatusText(live);
+      if (status) parts.push(status);
+    }
+    return parts.join("\n");
+  }
+
   /**
-   * Create coordination tools for an agent
+   * Deliver pending messages to a RUNNING agent via session.inject(). The
+   * messages stay "pending" (but in flight) until the session reports a history
+   * that contains them. Agents without a live session get their pending
+   * messages when they are next launched (see runAgent).
    */
+  function dispatch(agentId: string): void {
+    const entry = running.get(agentId);
+    if (!entry?.session || entry.session.done) return;
+    const msgs = pendingFor(agentId);
+    if (msgs.length === 0) return;
+    const message: Message = {
+      role: "user",
+      content: formatMessages(agentId, msgs, true),
+    };
+    if (!entry.session.inject(message)) return;
+    entry.inFlight.set(message, msgs);
+    for (const m of msgs) inFlightIds.add(m.id);
+    logger.info(
+      `Injected ${msgs.length} message(s) into running agent ${agentId}: ${msgs.map((m) => m.id).join(", ")}`,
+    );
+  }
+
+  /** Mark in-flight messages that are now part of `history` as delivered. */
+  async function confirmDelivered(
+    entry: LiveEntry,
+    history: Message[],
+  ): Promise<void> {
+    for (const [message, msgs] of [...entry.inFlight]) {
+      if (!history.includes(message)) continue;
+      entry.inFlight.delete(message);
+      for (const m of msgs) {
+        inFlightIds.delete(m.id);
+        m.status = "delivered";
+        await emit("onMessageDelivered", m);
+      }
+    }
+  }
+
+  /** Return in-flight messages to plain "pending" so they are delivered on the next launch. */
+  function revertMessages(agentId: string, entry: LiveEntry, message: Message): void {
+    const msgs = entry.inFlight.get(message)!;
+    entry.inFlight.delete(message);
+    for (const m of msgs) inFlightIds.delete(m.id);
+    logger.info(
+      `Messages ${msgs.map((m) => m.id).join(", ")} not delivered to ${agentId} before its session ended; will deliver on next launch`,
+    );
+  }
+
+  /**
+   * After a session returns, every message it accepted is either in its history
+   * (handled by confirmDelivered) or reported in result.undeliveredMessages
+   * (agentic-loop's inject() contract). Undelivered ones go back to "pending".
+   */
+  function reconcileUndelivered(
+    agentId: string,
+    entry: LiveEntry,
+    undelivered: Message[],
+  ): void {
+    for (const message of undelivered) {
+      if (entry.inFlight.has(message)) revertMessages(agentId, entry, message);
+    }
+    if (entry.inFlight.size > 0) {
+      const ids = [...entry.inFlight.values()].flat().map((m) => m.id);
+      throw new Error(
+        `Invariant violated: messages ${ids.join(", ")} accepted by ${agentId}'s session are neither in its history nor in undeliveredMessages`,
+      );
+    }
+  }
+
+  /** The session failed without returning a result: nothing it accepted was delivered. */
+  function revertAllInFlight(agentId: string, entry: LiveEntry): void {
+    for (const message of [...entry.inFlight.keys()]) revertMessages(agentId, entry, message);
+  }
+
+  /** Record a new message and deliver it to a running recipient. */
+  async function postMessage(message: TeamMessage): Promise<void> {
+    state.messages.push(message);
+    const sent = emit("onMessageSent", message);
+    dispatch(message.to);
+    await sent;
+  }
+
+  function unblock(agentId: string, askId: string): Promise<void> | undefined {
+    const s = state.agentStates.get(agentId);
+    if (!s || s.blockedOn !== askId) return undefined;
+    s.status = s.currentTask ? "working" : "idle";
+    s.blockedOn = undefined;
+    logger.info(`Agent ${agentId} unblocked (reply to ${askId})`);
+    return emit("onAgentUnblocked", agentId);
+  }
+
+  /** Mark an ask as answered by `reply` and unblock the asker. */
+  function answerAsk(ask: TeamMessage): void {
+    if (ask.status === "pending") {
+      ask.status = "delivered";
+      emit("onMessageDelivered", ask);
+    }
+    unblock(ask.from, ask.id);
+    wake();
+  }
+
+  // ---- Coordination tools ------------------------------------------------------
+
   function createCoordinationTools(agentId: string): Record<string, Tool> {
-    const isManager = agentId === config.manager.id;
+    const isManager = agentId === managerId;
+
+    async function sendAsk(to: string, question: string) {
+      const message: TeamMessage = {
+        id: nextMessageId(),
+        from: agentId,
+        to,
+        type: "ask",
+        content: question,
+        status: "pending",
+        createdAt: new Date().toISOString(),
+      };
+      await postMessage(message);
+      logger.info(
+        `Agent ${agentId} asked ${to}: ${question.substring(0, 50)}...`,
+      );
+      return {
+        __suspend__: true,
+        reason: "waiting_for_reply",
+        data: { messageId: message.id, to },
+      };
+    }
 
     const tools: Record<string, Tool> = {
       ask: isManager
@@ -104,36 +450,20 @@ export function createAgentTeam(config: AgentTeamConfig): AgentTeam {
               to: z
                 .string()
                 .describe(
-                  "Who to ask (either anagent ID like 'Bailey#1' or the name of the external entity)",
+                  "Who to ask (either an agent ID like 'Bailey#1' or the name of the external entity)",
                 ),
               question: z.string().describe("Your question"),
             }),
             execute: async (args: { to: string; question: string }) => {
-              const messageId = config.generateMessageId
-                ? config.generateMessageId(state.messages)
-                : generateMessageId(state.messages);
-              const message: TeamMessage = {
-                id: messageId,
-                from: agentId,
-                to: args.to,
-                type: "ask",
-                content: args.question,
-                status: "pending",
-                createdAt: new Date().toISOString(),
-              };
-
-              state.messages.push(message);
-              await config.callbacks?.onMessageSent?.(message);
-
-              logger.info(
-                `Agent ${agentId} asked ${args.to}: ${args.question.substring(0, 50)}...`,
-              );
-
-              return {
-                __suspend__: true,
-                reason: "waiting_for_reply",
-                data: { messageId, to: args.to },
-              };
+              if (args.to === agentId) {
+                return { error: "You cannot ask yourself a question." };
+              }
+              if (parked.has(args.to)) {
+                return {
+                  error: `${args.to} is offline for the rest of this run and cannot answer.`,
+                };
+              }
+              return sendAsk(args.to, args.question);
             },
           }
         : {
@@ -142,34 +472,8 @@ export function createAgentTeam(config: AgentTeamConfig): AgentTeam {
             inputSchema: z.object({
               question: z.string().describe("Your question for the manager"),
             }),
-            execute: async (args: { question: string }) => {
-              const managerId = config.manager.id;
-              const messageId = config.generateMessageId
-                ? config.generateMessageId(state.messages)
-                : generateMessageId(state.messages);
-              const message: TeamMessage = {
-                id: messageId,
-                from: agentId,
-                to: managerId,
-                type: "ask",
-                content: args.question,
-                status: "pending",
-                createdAt: new Date().toISOString(),
-              };
-
-              state.messages.push(message);
-              await config.callbacks?.onMessageSent?.(message);
-
-              logger.info(
-                `Agent ${agentId} asked manager ${managerId}: ${args.question.substring(0, 50)}...`,
-              );
-
-              return {
-                __suspend__: true,
-                reason: "waiting_for_reply",
-                data: { messageId, to: managerId },
-              };
-            },
+            execute: async (args: { question: string }) =>
+              sendAsk(managerId, args.question),
           },
 
       tell: {
@@ -188,82 +492,49 @@ export function createAgentTeam(config: AgentTeamConfig): AgentTeam {
           message: string;
           inReplyTo?: string;
         }) => {
-          const messageId = config.generateMessageId
-            ? config.generateMessageId(state.messages)
-            : generateMessageId(state.messages);
-          const message: TeamMessage = {
-            id: messageId,
-            from: agentId,
-            to: args.to,
-            type: "tell",
-            content: args.message,
-            status: "pending",
-            createdAt: new Date().toISOString(),
-            inReplyTo: args.inReplyTo,
-          };
-
-          state.messages.push(message);
-
-          // Find the ask this is replying to - either explicitly via inReplyTo,
-          // or auto-detect if the recipient has a pending ask from the sender
+          // Find the ask this is replying to: explicitly via inReplyTo, or the
+          // oldest unanswered ask from the recipient to us (LLMs often omit
+          // inReplyTo). This does NOT require the asker to be "blocked" yet:
+          // with concurrency the reply can race ahead of the asker's onSuspend.
           let originalAsk: TeamMessage | undefined;
           if (args.inReplyTo) {
             originalAsk = state.messages.find(
               (m) => m.id === args.inReplyTo && m.type === "ask",
             );
           } else {
-            // Auto-detect: if the recipient is blocked waiting for a reply from this sender,
-            // treat this tell as the reply (LLMs often omit inReplyTo)
-            const recipientState = state.agentStates.get(args.to);
-            if (
-              recipientState &&
-              recipientState.status === "blocked" &&
-              recipientState.blockedOn
-            ) {
-              const pendingAsk = state.messages.find(
-                (m) =>
-                  m.id === recipientState.blockedOn &&
-                  m.type === "ask" &&
-                  m.from === args.to &&
-                  m.to === agentId,
-              );
-              if (pendingAsk) {
-                originalAsk = pendingAsk;
-                message.inReplyTo = pendingAsk.id;
-                logger.info(
-                  `Auto-matched tell from ${agentId} to ${args.to} as reply to ${pendingAsk.id}`,
-                );
-              }
-            }
-          }
-
-          if (originalAsk) {
-            originalAsk.status = "delivered";
-            await config.callbacks?.onMessageDelivered?.(originalAsk);
-
-            // Unblock the agent that sent the original ask
-            const askerState = state.agentStates.get(originalAsk.from);
-            if (askerState && askerState.blockedOn === originalAsk.id) {
-              askerState.status = askerState.currentTask ? "working" : "idle";
-              askerState.blockedOn = undefined;
-
-              // Deliver immediately into conversation history — agent is mid-session
-              message.status = "delivered";
-              askerState.conversationHistory.push({
-                role: "user",
-                content: `Reply to your question from ${agentId}:\n\n${args.message}`,
-              });
-
-              await config.callbacks?.onAgentUnblocked?.(originalAsk.from);
+            originalAsk = state.messages.find(
+              (m) =>
+                m.type === "ask" &&
+                m.from === args.to &&
+                m.to === agentId &&
+                !hasReply(m.id),
+            );
+            if (originalAsk) {
               logger.info(
-                `Agent ${originalAsk.from} unblocked by reply from ${agentId} to ${originalAsk.id}`,
+                `Auto-matched tell from ${agentId} to ${args.to} as reply to ${originalAsk.id}`,
               );
             }
-            // If originalAsk exists but agent isn't currently blocked (race condition or
-            // already resumed), still mark the tell as pending so it gets injected on next run
           }
 
-          await config.callbacks?.onMessageSent?.(message);
+          const message: TeamMessage = {
+            id: nextMessageId(),
+            from: agentId,
+            to: args.to,
+            type: "tell",
+            content: args.message,
+            status: "pending",
+            createdAt: new Date().toISOString(),
+            inReplyTo: originalAsk?.id ?? args.inReplyTo,
+          };
+
+          state.messages.push(message);
+          const sent = emit("onMessageSent", message);
+          if (originalAsk) answerAsk(originalAsk);
+          // Running recipient: injected now. Otherwise it stays pending and is
+          // delivered when the recipient is next launched.
+          dispatch(message.to);
+          await sent;
+          await callbackChain;
 
           logger.info(
             `Agent ${agentId} told ${args.to}: ${args.message.substring(0, 50)}...`,
@@ -271,7 +542,7 @@ export function createAgentTeam(config: AgentTeamConfig): AgentTeam {
 
           return {
             success: true,
-            messageId,
+            messageId: message.id,
           };
         },
       },
@@ -308,25 +579,21 @@ export function createAgentTeam(config: AgentTeamConfig): AgentTeam {
               const agentTasks = state.tasks.filter(
                 (t) => t.assignee === agent.id,
               );
-              const activeTasks = agentTasks.filter(
-                (t) => t.status === "active",
-              );
-              const queuedTasks = agentTasks.filter(
-                (t) => t.status === "queued",
-              );
-              const completedTasks = agentTasks.filter(
-                (t) => t.status === "completed",
-              );
-
               return {
                 agentId: agent.id,
                 role: agent.role,
                 status: agent.status,
+                running: running.has(agent.id),
+                offline: parked.has(agent.id),
                 currentTask: agent.currentTask,
                 blockedOn: agent.blockedOn,
-                activeTasks: activeTasks.length,
-                queuedTasks: queuedTasks.length,
-                completedTasks: completedTasks.length,
+                activeTasks: agentTasks.filter((t) => t.status === "active")
+                  .length,
+                queuedTasks: agentTasks.filter((t) => t.status === "queued")
+                  .length,
+                completedTasks: agentTasks.filter(
+                  (t) => t.status === "completed",
+                ).length,
               };
             },
           );
@@ -367,18 +634,19 @@ export function createAgentTeam(config: AgentTeamConfig): AgentTeam {
           title: string;
           brief: string;
         }) => {
-          // Check if assignee exists
           const assigneeState = state.agentStates.get(args.assignee);
-          if (!assigneeState) {
+          if (!assigneeState || args.assignee === managerId) {
             return {
               error: `Unknown team member: ${args.assignee}`,
             };
           }
+          if (parked.has(args.assignee)) {
+            return {
+              error: `${args.assignee} is offline for the rest of this run (repeated failures). Assign the task to another team member.`,
+            };
+          }
 
-          // Create task
-          const taskId = config.generateTaskId
-            ? config.generateTaskId(state.tasks)
-            : generateTaskId(state.tasks);
+          const taskId = nextTaskId();
           const task: Task = {
             id: taskId,
             title: args.title,
@@ -389,19 +657,28 @@ export function createAgentTeam(config: AgentTeamConfig): AgentTeam {
             createdAt: new Date().toISOString(),
           };
 
-          // If assignee is idle, make this task active
-          if (!assigneeState.currentTask) {
+          // Activate only if the assignee is free: no current task, no live
+          // session (which could end with a task_complete meant for something
+          // else and would complete a task it never saw), and not blocked.
+          // Otherwise the task is activated when its current session ends.
+          if (
+            !assigneeState.currentTask &&
+            !running.has(args.assignee) &&
+            assigneeState.status !== "blocked"
+          ) {
             task.status = "active";
             assigneeState.currentTask = taskId;
             assigneeState.status = "working";
           }
 
           state.tasks.push(task);
-          await config.callbacks?.onTaskCreated?.(task);
-
-          if (task.status === "active") {
-            await config.callbacks?.onTaskActivated?.(task);
-          }
+          const created = emit("onTaskCreated", task);
+          if (task.status === "active") emit("onTaskActivated", task);
+          // Let the scheduler start the assignee now, while the manager is
+          // still mid-session.
+          wake();
+          await created;
+          await callbackChain;
 
           logger.info(
             `Task ${taskId} assigned to ${args.assignee}: ${args.title}`,
@@ -424,7 +701,6 @@ export function createAgentTeam(config: AgentTeamConfig): AgentTeam {
           "Wait for assigned tasks to be completed. Call this after you've assigned all tasks and are waiting for your team to finish their work. Your session will pause until task completions arrive.",
         inputSchema: z.object({}),
         execute: async () => {
-          // Check for incomplete tasks
           const incompleteTasks = state.tasks.filter(
             (t) => t.status === "active" || t.status === "queued",
           );
@@ -437,7 +713,16 @@ export function createAgentTeam(config: AgentTeamConfig): AgentTeam {
             };
           }
 
-          // Suspend to wait for completions
+          const workable = incompleteTasks.filter(
+            (t) => !parked.has(t.assignee),
+          );
+          if (workable.length === 0) {
+            return {
+              allComplete: false,
+              message: `Nobody is working on the remaining tasks (${incompleteTasks.map((t) => t.id).join(", ")}): their assignees are offline. Reassign them to other team members, or finish the goal without them.`,
+            };
+          }
+
           logger.info(
             `Manager waiting for ${incompleteTasks.length} incomplete tasks`,
           );
@@ -457,35 +742,31 @@ export function createAgentTeam(config: AgentTeamConfig): AgentTeam {
     return tools;
   }
 
-  /**
-   * Build the default system prompt for an agent if none is provided
-   */
+  // ---- Prompts -----------------------------------------------------------------
+
   function buildDefaultSystemPrompt(agentId: string): string {
-    if (agentId === config.manager.id) {
+    if (agentId === managerId) {
       return "You are a project manager coordinating a team of AI agents.";
     }
     const member = config.team.find((m) => m.id === agentId);
     return `You are a ${member?.role || "team member"} on a collaborative AI team.`;
   }
 
-  /**
-   * Build initial message for an agent based on their state
-   */
-  function buildInitialMessage(agentId: string): string | undefined {
-    const agentState = state.agentStates.get(agentId);
-    if (!agentState) {
-      return undefined;
-    }
-
-    const isManager = agentId === config.manager.id;
+  /** First user message of an agent with an empty history. */
+  function buildInitialMessage(agentId: string, pending: TeamMessage[]): string {
+    const agentState = state.agentStates.get(agentId)!;
     const parts: string[] = [];
 
-    // Manager first-time startup: include goal + standard lifecycle instructions
-    if (isManager && agentState.conversationHistory.length === 0) {
+    if (agentId === managerId) {
       const teamList =
         config.team.length > 0
           ? config.team.map((m) => `- ${m.id} (${m.role})`).join("\n")
           : "(no team members — you may complete this goal yourself)";
+      const concurrency = Math.max(1, Math.floor(config.maxConcurrency ?? 1));
+      const parallelHint =
+        concurrency > 1 && config.team.length > 1
+          ? `\n- Up to ${concurrency} agents (including you) work at the same time. When the work splits into independent parts, assign them to different team members up front so they can work in parallel.`
+          : "";
 
       parts.push(`# Goal\n${config.goal}`);
       parts.push(`\n# Your Role as Manager
@@ -501,7 +782,7 @@ You coordinate the team to achieve this goal by breaking it down into tasks and 
 ## Task Assignment
 - Only assign a task when you have all the information the agent needs to execute it. Do not assign tasks that depend on answers you haven't received yet.
 - Write briefs that are complete and self-contained. The agent will only see the brief — not the overall goal, not your conversation history, not any external replies you have received. Include everything they need directly in the brief.
-- Never instruct an agent to contact external parties or ask BigBoss for something. You are the sole external contact. If you need information from outside, get it yourself first, then include it in the brief.
+- Never instruct an agent to contact external parties or ask BigBoss for something. You are the sole external contact. If you need information from outside, get it yourself first, then include it in the brief.${parallelHint}
 
 ## Communication
 - You are the sole point of contact for external entities. Team members cannot ask external parties directly — their questions always route to you.
@@ -516,540 +797,410 @@ You coordinate the team to achieve this goal by breaking it down into tasks and 
 ${teamList}
 
 Begin by analyzing the goal. If the goal explicitly requires external input before work can begin, gather it first using \`ask\`. Otherwise, assign tasks to your team immediately.`);
-
-      return parts.join("\n");
-    }
-
-    // Worker first-time startup: include task brief + standard worker instructions
-    if (!isManager && agentState.conversationHistory.length === 0) {
+    } else {
       const task = agentState.currentTask
         ? state.tasks.find((t) => t.id === agentState.currentTask)
         : undefined;
-
+      parts.push(
+        `# Your Assignment\nYou are ${agentId}, a ${agentState.role}.`,
+      );
       if (task) {
-        parts.push(
-          `# Your Assignment\nYou are ${agentId}, a ${agentState.role}.`,
-        );
         parts.push(
           `\n## Task: ${task.title}\nTask ID: ${task.id}\n\n${task.brief}`,
         );
         parts.push(
           `\nWhen you complete your task, call \`task_complete\` with a summary of what you accomplished.\nIf you need clarification or help, use the \`ask\` tool — your question will go to your manager, who will answer it or escalate it externally.`,
         );
-      }
-
-      // Include any unread messages (e.g. task notification)
-      const unreadMessages = state.messages.filter(
-        (m) => m.to === agentId && m.status === "pending",
-      );
-      if (unreadMessages.length > 0) {
-        parts.push(`\n# Pending Messages`);
-        for (const msg of unreadMessages) {
-          parts.push(`\nFrom ${msg.from}:`);
-          if (msg.type === "ask") {
-            parts.push(`\n**Question:** ${msg.content}\n`);
-          } else {
-            parts.push(`\n${msg.content}\n`);
-          }
-          msg.status = "delivered";
-          config.callbacks?.onMessageDelivered?.(msg);
-        }
-      }
-
-      return parts.length > 0 ? parts.join("\n") : undefined;
-    }
-
-    // Re-activation: include pending messages only (agent already has context)
-    const unreadMessages = state.messages.filter(
-      (m) => m.to === agentId && m.status === "pending",
-    );
-
-    if (unreadMessages.length > 0) {
-      parts.push(`# Pending Messages`);
-      for (const msg of unreadMessages) {
-        parts.push(`\nFrom ${msg.from}:`);
-        if (msg.type === "ask") {
-          parts.push(`\n**Question:** ${msg.content}\n`);
-        } else {
-          parts.push(`\n${msg.content}\n`);
-        }
-        msg.status = "delivered";
-        config.callbacks?.onMessageDelivered?.(msg);
+      } else {
+        parts.push(
+          `\nYou have no task right now. Handle the messages below, then call \`task_complete\` with a short summary.`,
+        );
       }
     }
 
-    return parts.length > 0 ? parts.join("\n") : undefined;
+    if (pending.length > 0) {
+      parts.push("\n" + formatMessages(agentId, pending, false));
+    }
+    return parts.join("\n");
   }
 
-  /**
-   * Handle task completion
-   */
+  // ---- Task / suspension bookkeeping --------------------------------------------
+
   async function handleTaskCompletion(
     agentId: string,
     finalOutput: string,
   ): Promise<void> {
-    const agentState = state.agentStates.get(agentId);
-    if (!agentState) {
-      throw new Error(`Agent ${agentId} not found`);
-    }
+    const agentState = state.agentStates.get(agentId)!;
 
     // Special case: manager completing their task = goal complete
-    if (agentId === config.manager.id) {
+    if (agentId === managerId) {
       state.goalComplete = true;
       state.goalSummary = finalOutput;
-      await config.callbacks?.onGoalComplete?.(finalOutput);
+      await emit("onGoalComplete", finalOutput);
       logger.info(`Goal completed by manager: ${finalOutput}`);
       return;
     }
 
-    // Regular task completion
     const task = state.tasks.find((t) => t.id === agentState.currentTask);
     if (!task) {
-      // Agent had no current task (e.g., was run to respond to messages).
-      // Treat as a graceful session end rather than an error.
+      // Agent had no current task (e.g. was run to respond to messages).
       logger.info(
         `Agent ${agentId} called task_complete with no active task (likely finished responding to messages)`,
       );
-      agentState.status = "idle";
+      if (agentState.status !== "blocked") agentState.status = "idle";
       return;
     }
 
-    // Update task
     task.status = "completed";
     task.completedAt = new Date().toISOString();
     task.completionSummary = finalOutput;
-    await config.callbacks?.onTaskCompleted?.(task);
-
-    logger.info(`Task ${task.id} completed by ${agentId}`);
-
-    // Clear agent's current task
     agentState.currentTask = undefined;
     agentState.status = "idle";
+    const completed = emit("onTaskCompleted", task);
+    logger.info(`Task ${task.id} completed by ${agentId}`);
 
     // Notify task creator
-    const notificationId = config.generateMessageId
-      ? config.generateMessageId(state.messages)
-      : generateMessageId(state.messages);
-    const notification: TeamMessage = {
-      id: notificationId,
+    await postMessage({
+      id: nextMessageId(),
       from: agentId,
       to: task.createdBy,
       type: "tell",
       content: `Task ${task.id} "${task.title}" completed:\n\n${task.completionSummary}`,
       status: "pending",
       createdAt: new Date().toISOString(),
-    };
-    state.messages.push(notification);
-    await config.callbacks?.onMessageSent?.(notification);
-
-    // Check for queued tasks for this agent
-    const queuedTask = state.tasks.find(
-      (t) => t.assignee === agentId && t.status === "queued",
-    );
-
-    if (queuedTask) {
-      queuedTask.status = "active";
-      agentState.currentTask = queuedTask.id;
-      agentState.status = "working";
-
-      // Inject new task context into the agent's conversation so they know about it
-      agentState.conversationHistory.push({
-        role: "user",
-        content: `You have a new task assignment.\n\n# New Task: ${queuedTask.title}\nTask ID: ${queuedTask.id}\n\n${queuedTask.brief}\n\nPlease work on this task and call task_complete when done.`,
-      });
-
-      await config.callbacks?.onTaskActivated?.(queuedTask);
-      logger.info(`Task ${queuedTask.id} activated for ${agentId}`);
-    }
+    });
+    await completed;
   }
 
-  /**
-   * Handle agent suspension
-   */
+  /** Activate the agent's next queued task if it is free. Only called while it has no live session. */
+  async function activateQueuedTask(agentId: string): Promise<void> {
+    const s = state.agentStates.get(agentId);
+    if (!s || s.currentTask || agentId === managerId) return;
+    const queued = state.tasks.find(
+      (t) => t.assignee === agentId && t.status === "queued",
+    );
+    if (!queued) return;
+    queued.status = "active";
+    s.currentTask = queued.id;
+    if (s.status !== "blocked") s.status = "working";
+    if (s.conversationHistory.length > 0) {
+      s.conversationHistory = [
+        ...s.conversationHistory,
+        {
+          role: "user",
+          content: `You have a new task assignment.\n\n# New Task: ${queued.title}\nTask ID: ${queued.id}\n\n${queued.brief}\n\nPlease work on this task and call task_complete when done.`,
+        },
+      ];
+    }
+    logger.info(`Task ${queued.id} activated for ${agentId}`);
+    await emit("onTaskActivated", queued);
+  }
+
   async function handleAgentSuspension(
     agentId: string,
     messageId: string,
   ): Promise<void> {
-    const agentState = state.agentStates.get(agentId);
-    if (!agentState) {
-      throw new Error(`Agent ${agentId} not found`);
+    const agentState = state.agentStates.get(agentId)!;
+
+    // Race: the answer may have arrived while this session was still finishing
+    // the turn that issued the ask. Don't block on an answered ask; the reply is
+    // pending and is delivered on the next launch.
+    if (hasReply(messageId)) {
+      logger.info(
+        `Agent ${agentId} suspended on ${messageId} but the reply already arrived`,
+      );
+      return;
     }
 
     agentState.status = "blocked";
     agentState.blockedOn = messageId;
-
-    await config.callbacks?.onAgentBlocked?.(agentId, messageId);
     logger.info(`Agent ${agentId} blocked waiting for message ${messageId}`);
+    await emit("onAgentBlocked", agentId, messageId);
   }
 
-  // Internal helper functions for run loop
-  let shouldStop = false;
-  let stopResolver: ((state: AgentTeamState) => void) | undefined = undefined;
-  const activeAgentSessions: Set<AgentSession> = new Set(); // Track all active agent sessions
+  // ---- Usage -------------------------------------------------------------------
+
+  function recordUsage(agentId: string, delta: UsageTotals): void {
+    const s = state.agentStates.get(agentId);
+    if (!s) return;
+    s.usage ??= emptyUsage();
+    addUsage(s.usage, delta);
+    addUsage(runUsage, delta);
+  }
+
+  function getUsage(): TeamUsage {
+    const total = emptyUsage();
+    const byAgent: Record<string, UsageTotals> = {};
+    for (const [id, s] of state.agentStates) {
+      const u = { ...emptyUsage(), ...(s.usage ?? {}) };
+      byAgent[id] = u;
+      addUsage(total, u);
+    }
+    return { total, byAgent };
+  }
+
+  // ---- Scheduler ---------------------------------------------------------------
 
   function getBlockedAgents(): Array<{ agentId: string; messageId: string }> {
     const blocked: Array<{ agentId: string; messageId: string }> = [];
     for (const [agentId, agentState] of state.agentStates) {
       if (agentState.status === "blocked" && agentState.blockedOn) {
-        blocked.push({
-          agentId,
-          messageId: agentState.blockedOn,
-        });
+        blocked.push({ agentId, messageId: agentState.blockedOn });
       }
     }
     return blocked;
   }
 
-  function getNextWork(): WorkItem[] {
-    const workItems: WorkItem[] = [];
-    for (const [agentId, agentState] of state.agentStates) {
-      if (agentState.status === "blocked" || !agentState.currentTask) {
+  /** Agents that could start a session right now, manager first. */
+  function getRunnable(): string[] {
+    const out: string[] = [];
+    for (const [agentId, s] of state.agentStates) {
+      if (running.has(agentId) || parked.has(agentId)) continue;
+      if (s.status === "blocked") continue;
+      if (agentId === managerId) {
+        if (managerNeedsRun || pendingFor(agentId).length > 0)
+          out.unshift(agentId);
         continue;
       }
-      const task = state.tasks.find((t) => t.id === agentState.currentTask);
-      if (task && task.status === "active") {
-        workItems.push({
+      const task = s.currentTask
+        ? state.tasks.find((t) => t.id === s.currentTask)
+        : undefined;
+      if ((task && task.status === "active") || pendingFor(agentId).length > 0) {
+        out.push(agentId);
+      }
+    }
+    return out;
+  }
+
+  async function parkAgent(agentId: string, reason: string): Promise<void> {
+    parked.add(agentId);
+    const s = state.agentStates.get(agentId)!;
+    logger.error(`Taking ${agentId} offline for the rest of this run: ${reason}`);
+    if (agentId === managerId) return; // nobody above the manager to tell
+    await postMessage({
+      id: nextMessageId(),
+      from: agentId,
+      to: managerId,
+      type: "tell",
+      content: `Agent ${agentId} has been taken offline for the rest of this run (${reason}). ${s.currentTask ? `Its task ${s.currentTask} was not completed; reassign the work to another team member or finish without it.` : ""}`.trim(),
+      status: "pending",
+      createdAt: new Date().toISOString(),
+    });
+  }
+
+  /** Launch one session for agentId and keep the bookkeeping consistent. */
+  function launch(agentId: string): void {
+    const isManager = agentId === managerId;
+    if (isManager) {
+      managerNeedsRun = false;
+      managerWaiting = false;
+    }
+    const entry: LiveEntry = {
+      done: Promise.resolve(),
+      inFlight: new Map(),
+      lastUsage: emptyUsage(),
+    };
+    running.set(agentId, entry);
+    entry.done = (async () => {
+      let result: AgentRunResult;
+      try {
+        result = await runAgent(agentId, entry);
+      } catch (error) {
+        // runAgent already catches; this is belt-and-braces isolation.
+        result = {
           agentId,
-          taskId: task.id,
-          task,
-        });
+          finalOutput: "",
+          completionReason: "error",
+          error: error as Error,
+        };
       }
-    }
-    return workItems;
+      try {
+        // All post-processing happens while the agent still counts as running,
+        // so the scheduler can't relaunch it half-way through.
+        await afterSession(agentId, result);
+      } catch (error) {
+        logger.error(`Error after session of ${agentId}:`, error);
+      }
+      running.delete(agentId);
+      emitStateChange();
+      wake();
+    })();
   }
 
-  /**
-   * Get agents that are idle but have pending messages they need to respond to.
-   */
-  function getAgentsWithPendingMessages(): string[] {
-    const agents: string[] = [];
-    for (const [agentId, agentState] of state.agentStates) {
-      if (agentState.status === "blocked") continue;
-      const hasPending = state.messages.some(
-        (m) => m.to === agentId && m.status === "pending",
+  async function afterSession(
+    agentId: string,
+    result: AgentRunResult,
+  ): Promise<void> {
+    const isManager = agentId === managerId;
+    await activateQueuedTask(agentId);
+
+    if (result.completionReason === "error" && !shouldStop) {
+      const n = (consecutiveFailures.get(agentId) ?? 0) + 1;
+      consecutiveFailures.set(agentId, n);
+      const max = config.maxConsecutiveFailures ?? DEFAULT_MAX_CONSECUTIVE_FAILURES;
+      logger.error(
+        `Session of ${agentId} failed (${n}/${max}): ${result.error?.message ?? "unknown error"}`,
       );
-      if (hasPending) {
-        agents.push(agentId);
-      }
-    }
-    return agents;
-  }
-
-  // The AgentTeam interface implementation
-  const team: AgentTeam = {
-    teamId: config.teamId,
-
-    async run(): Promise<{
-      complete: boolean;
-      blockedAgents: Array<{ agentId: string; messageId: string }>;
-      iterations: number;
-    }> {
-      shouldStop = false;
-      const maxIterations = 100;
-      let iterations = 0;
-
-      logger.info(`Starting autonomous team run for goal: ${config.goal}`);
-
-      // Start with the manager
-      logger.info("Running manager to assign work...");
-      await runAgent(config.manager.id);
-
-      // Main loop
-      while (iterations < maxIterations && !state.goalComplete && !shouldStop) {
-        iterations++;
-        logger.info(`\n=== Iteration ${iterations} ===`);
-
-        // Check if the manager is blocked on an external entity — only the manager
-        // can ask externally, so this is the only case that requires external input.
-        const blocked = getBlockedAgents();
-        if (blocked.length > 0) {
-          const managerBlock = blocked.find((b) => {
-            if (b.agentId !== config.manager.id) return false;
-            const msg = state.messages.find((m) => m.id === b.messageId);
-            return msg && !state.agentStates.has(msg.to);
-          });
-
-          if (managerBlock) {
-            logger.info(
-              `Manager blocked on external input: ${managerBlock.agentId} waiting on ${managerBlock.messageId}`,
-            );
-            return {
-              complete: false,
-              blockedAgents: [managerBlock],
-              iterations,
-            };
-          }
-        }
-
-        // Get work items for team members
-        const workItems = getNextWork();
-
-        // If no work items but there are internally blocked agents,
-        // check if any idle agents have pending messages they need to respond to
-        if (workItems.length === 0 && blocked.length > 0) {
-          const agentsWithMessages = getAgentsWithPendingMessages();
-          if (agentsWithMessages.length > 0) {
-            for (const responderId of agentsWithMessages) {
-              if (shouldStop) break;
-              logger.info(
-                `Running ${responderId} to respond to pending messages...`,
-              );
-              await runAgent(responderId);
-            }
-            continue; // Re-evaluate loop state after running responders
-          } else {
-            // All blocked agents are internal, no one can respond - stuck
-            logger.info(
-              "No work and agents internally blocked with no responders - ending run",
-            );
-            break;
-          }
-        }
-
-        if (workItems.length === 0 && blocked.length === 0) {
-          // No work and no blocked agents - check if manager needs to run
-          const managerState = state.agentStates.get(config.manager.id);
-          if (managerState && managerState.status !== "blocked") {
-            logger.info("No work items, running manager to check status...");
-            const managerResult = await runAgent(config.manager.id);
-
-            if (managerResult.completionReason === "task_complete") {
-              // Manager completed the goal
-              break;
-            }
-
-            // If manager still found no work, we might be stuck
-            const workItemsAfter = getNextWork();
-            if (
-              workItemsAfter.length === 0 &&
-              getBlockedAgents().length === 0
-            ) {
-              logger.info("No work and no blocked agents - ending run");
-              break;
-            }
-          } else {
-            logger.info("No work and manager is blocked - ending run");
-            break;
-          }
-        }
-
-        // Run all agents with work
-        for (const work of workItems) {
-          if (shouldStop) break;
-          logger.info(`Running ${work.agentId} on task ${work.taskId}...`);
-          const workerResult = await runAgent(work.agentId);
-
-          // Check if goal completed
-          if (state.goalComplete) {
-            break;
-          }
-
-          // If the worker suspended waiting for the manager, wake the manager
-          // immediately so it can handle the question before the next iteration.
-          if (
-            workerResult.suspended &&
-            workerResult.suspendInfo?.reason === "waiting_for_reply"
-          ) {
-            const blockedMsgId = workerResult.suspendInfo.data?.messageId;
-            const blockedMsg = blockedMsgId
-              ? state.messages.find((m) => m.id === blockedMsgId)
-              : undefined;
-            if (blockedMsg && blockedMsg.to === config.manager.id) {
-              const managerState = state.agentStates.get(config.manager.id);
-              if (managerState && managerState.status !== "blocked") {
-                logger.info(
-                  `Worker ${work.agentId} asked manager a question — waking manager to handle it...`,
-                );
-                await runAgent(config.manager.id);
-              }
-            }
-          }
-        }
-
-        // After agents complete tasks, run manager to process notifications
-        if (!state.goalComplete && !shouldStop) {
-          const managerState = state.agentStates.get(config.manager.id);
-          if (managerState && managerState.status !== "blocked") {
-            logger.info("Running manager to process completions...");
-            await runAgent(config.manager.id);
-          }
-        }
-      }
-
-      if (shouldStop) {
-        logger.info("Team run stopped by user");
-        if (stopResolver) {
-          const resolver = stopResolver;
-          stopResolver = undefined;
-          resolver(state);
-        }
-      } else if (iterations >= maxIterations) {
-        logger.info(`Reached max iterations (${maxIterations})`);
-      }
-
-      logger.info(
-        `Team run complete. Goal complete: ${state.goalComplete}, Iterations: ${iterations}`,
-      );
-
-      return {
-        complete: state.goalComplete,
-        blockedAgents: getBlockedAgents(),
-        iterations,
-      };
-    },
-
-    async stop(): Promise<AgentTeamState> {
-      logger.info("Stop requested");
-      shouldStop = true;
-      await Promise.all(
-        [...activeAgentSessions].map((session) => session.stop()),
-      );
-      return state;
-    },
-
-    deliverMessageReply(messageId: string, replyContent: string): void {
-      // Find the original message
-      const originalMessage = state.messages.find((m) => m.id === messageId);
-      if (!originalMessage || originalMessage.type !== "ask") {
-        logger.error(
-          `Cannot deliver reply - message ${messageId} not found or not an ask`,
+      if (n >= max) {
+        await parkAgent(
+          agentId,
+          `${n} consecutive failed sessions; last error: ${result.error?.message ?? "unknown"}`,
         );
-        return;
       }
+    } else if (result.completionReason !== "stopped") {
+      consecutiveFailures.delete(agentId);
+    }
 
-      // Create reply message
-      const replyId = config.generateMessageId
-        ? config.generateMessageId(state.messages)
-        : generateMessageId(state.messages);
-      const reply: TeamMessage = {
-        id: replyId,
-        from: originalMessage.to,
-        to: originalMessage.from,
-        type: "tell",
-        content: replyContent,
-        status: "delivered",
-        inReplyTo: messageId,
-        createdAt: new Date().toISOString(),
-      };
+    const cap = config.maxTotalTurnsPerAgent;
+    const turns = state.agentStates.get(agentId)?.totalTurns ?? 0;
+    if (
+      cap != null &&
+      turns >= cap &&
+      !parked.has(agentId) &&
+      result.completionReason === "max_turns"
+    ) {
+      await parkAgent(agentId, `reached its lifetime limit of ${cap} turns`);
+    }
 
-      state.messages.push(reply);
-      originalMessage.status = "delivered";
+    if (isManager) {
+      if (
+        result.suspended &&
+        result.suspendInfo?.reason === "waiting_for_task_completions"
+      ) {
+        managerWaiting = true;
+      } else if (
+        (result.completionReason === "max_turns" ||
+          result.completionReason === "error") &&
+        !shouldStop
+      ) {
+        managerNeedsRun = true;
+      }
+    }
+  }
 
-      // Find the blocked agent and unblock them
-      const blockedAgentId = originalMessage.from;
-      const agentState = state.agentStates.get(blockedAgentId);
+  async function runScheduler(): Promise<TeamRunResult> {
+    shouldStop = false;
+    parked.clear();
+    consecutiveFailures.clear();
+    runUsage = emptyUsage();
+    runAbort = new AbortController();
+    const maxConcurrency = Math.max(1, Math.floor(config.maxConcurrency ?? 1));
+    const maxRuns = config.maxAgentRuns ?? DEFAULT_MAX_AGENT_RUNS;
+    let launches = 0;
+    let stallNudged = false;
+    const parkedThisRun = () => [...parked];
 
-      if (agentState && agentState.blockedOn === messageId) {
-        agentState.status = agentState.currentTask ? "working" : "idle";
-        agentState.blockedOn = undefined;
+    logger.info(
+      `Starting team run (maxConcurrency=${maxConcurrency}) for goal: ${config.goal}`,
+    );
 
-        // Add the reply to their conversation history
-        agentState.conversationHistory.push({
-          role: "user",
-          content: `Reply to your question from ${reply.from}:\n\n${replyContent}`,
-        });
+    // Tasks queued for agents that are free (e.g. after a crash) become active.
+    for (const agentId of state.agentStates.keys()) {
+      await activateQueuedTask(agentId);
+    }
 
-        config.callbacks?.onAgentUnblocked?.(blockedAgentId);
-        config.callbacks?.onMessageSent?.(reply);
-        config.callbacks?.onMessageDelivered?.(originalMessage);
+    // The manager runs first on a fresh team, or whenever it isn't parked
+    // waiting for task completions (e.g. it was stopped mid-session).
+    const mgr = state.agentStates.get(managerId)!;
+    if (mgr.status !== "blocked" && !state.goalComplete) {
+      managerNeedsRun =
+        mgr.conversationHistory.length === 0 || !managerWaiting;
+    }
 
+    while (!state.goalComplete && !shouldStop) {
+      // Fill free slots.
+      for (const agentId of getRunnable()) {
+        if (running.size >= maxConcurrency || launches >= maxRuns) break;
+        launches++;
+        if (agentId !== managerId) stallNudged = false;
         logger.info(
-          `Agent ${blockedAgentId} unblocked with reply to ${messageId}`,
+          `Launching ${agentId} (${running.size + 1}/${maxConcurrency} running, launch ${launches})`,
         );
+        launch(agentId);
       }
-    },
-  };
 
-  // Internal function to run an agent
-  async function runAgent(agentId: string): Promise<AgentRunResult> {
-    const agentState = state.agentStates.get(agentId);
-    if (!agentState) {
-      throw new Error(`Agent ${agentId} not found`);
+      if (running.size === 0) {
+        if (launches >= maxRuns) {
+          logger.info(`Reached max agent runs (${maxRuns})`);
+          break;
+        }
+        // Quiescent. If the manager is free, give it one chance to act
+        // (e.g. reassign work of an offline agent).
+        if (
+          !stallNudged &&
+          mgr.status !== "blocked" &&
+          !parked.has(managerId)
+        ) {
+          stallNudged = true;
+          managerNeedsRun = true;
+          logger.info("No runnable agents; giving the manager a chance to act");
+          continue;
+        }
+        break; // nothing running, nothing runnable: done or blocked
+      }
+
+      // Sleep until a session finishes or state changes (assign/reply/etc).
+      await new Promise<void>((resolve) => {
+        wakeResolver = resolve;
+        for (const entry of running.values()) entry.done.then(resolve);
+      });
     }
 
-    // Find agent config
-    const isManager = agentId === config.manager.id;
+    if (running.size > 0) {
+      // Goal complete (or stop requested) while sessions are still running:
+      // stop them so that nothing keeps working after run() resolves.
+      if (!shouldStop) {
+        logger.info(
+          `Goal complete; stopping still-running agents: ${[...running.keys()].join(", ")}`,
+        );
+      }
+      runAbort.abort();
+      await Promise.all([...running.values()].map((e) => e.done));
+    }
+
+    if (shouldStop) logger.info("Team run stopped by request");
+    emitStateChange();
+    await settle(callbackChain);
+
+    const blockedAgents = getBlockedAgents();
+    const managerBlock = blockedAgents.find((b) => {
+      if (b.agentId !== managerId) return false;
+      const msg = state.messages.find((m) => m.id === b.messageId);
+      return msg && !isAgent(msg.to);
+    });
+
+    logger.info(
+      `Team run complete. Goal complete: ${state.goalComplete}, sessions launched: ${launches}`,
+    );
+    return {
+      complete: state.goalComplete,
+      blockedAgents: managerBlock ? [managerBlock] : blockedAgents,
+      iterations: launches,
+      parkedAgents: parkedThisRun(),
+      usage: { ...runUsage },
+      stopped: shouldStop,
+    };
+  }
+
+  // ---- Running one agent session ------------------------------------------------
+
+  async function runAgent(
+    agentId: string,
+    entry: LiveEntry,
+  ): Promise<AgentRunResult> {
+    const agentState = state.agentStates.get(agentId)!;
+    const isManager = agentId === managerId;
     const agentConfig = isManager
       ? config.manager
       : config.team.find((m) => m.id === agentId);
-
     if (!agentConfig) {
       throw new Error(`Agent configuration not found for ${agentId}`);
     }
 
-    // Build coordination tools
-    const coordinationTools = createCoordinationTools(agentId);
-
-    // Merge with domain tools
     const allTools = {
-      ...coordinationTools,
+      ...createCoordinationTools(agentId),
       ...(agentConfig.tools || {}),
     };
-
-    // For agents with existing history, inject any pending messages into their conversation
-    // (buildInitialMessage handles the fresh-start case including pending messages)
-    if (agentState.conversationHistory.length > 0) {
-      const pendingMessages = state.messages.filter(
-        (m) => m.to === agentId && m.status === "pending",
-      );
-
-      if (pendingMessages.length > 0) {
-        const parts: string[] = ["# Pending Messages"];
-        for (const msg of pendingMessages) {
-          if (msg.type === "ask") {
-            parts.push(
-              `\nFrom ${msg.from} (message ${msg.id}):\n**Question:** ${msg.content}\nPlease reply using the tell tool with to="${msg.from}" and inReplyTo="${msg.id}".`,
-            );
-          } else {
-            parts.push(`\nFrom ${msg.from}:\n${msg.content}`);
-          }
-          msg.status = "delivered";
-          config.callbacks?.onMessageDelivered?.(msg);
-        }
-
-        // For the manager, add task status context so it knows what action to take next
-        if (agentId === config.manager.id) {
-          const incompleteTasks = state.tasks.filter(
-            (t) => t.status === "active" || t.status === "queued",
-          );
-          const completedTasks = state.tasks.filter(
-            (t) => t.status === "completed",
-          );
-
-          if (incompleteTasks.length > 0) {
-            parts.push(`\n## Current Task Status`);
-            parts.push(
-              `Completed: ${completedTasks.length}, Remaining: ${incompleteTasks.length}`,
-            );
-            parts.push(
-              `Remaining: ${incompleteTasks.map((t) => `${t.id} "${t.title}" (${t.status})`).join(", ")}`,
-            );
-            parts.push(
-              `\nYou MUST call wait_for_task_completions now to continue waiting for the remaining tasks.`,
-            );
-          } else if (completedTasks.length > 0) {
-            parts.push(`\n## All Tasks Complete`);
-            parts.push(`All ${completedTasks.length} tasks are finished.`);
-            parts.push(
-              `\nReview the results above and call task_complete with a summary to finalize the goal.`,
-            );
-          }
-        }
-
-        agentState.conversationHistory.push({
-          role: "user",
-          content: parts.join("\n"),
-        } as LoopMessage);
-      }
-    }
-
-    // Build initial message for fresh sessions (includes goal/task context + standard instructions)
-    const initialMessage =
-      agentState.conversationHistory.length === 0
-        ? buildInitialMessage(agentId)
-        : undefined;
-
-    logger.info(`Running agent ${agentId}...`);
 
     try {
       // Get any extra session callbacks from the factory (e.g. transcript management)
@@ -1057,23 +1208,62 @@ Begin by analyzing the goal. If the goal explicitly requires external input befo
         ? await config.sessionCallbacksFactory(agentId)
         : {};
 
-      // Run the agent session (returns AgentSession which is awaitable)
+      // From here to the session's creation everything is synchronous, so no
+      // message can slip in between collecting pending messages and the session
+      // being able to receive injections.
+      const history: Message[] = [...agentState.conversationHistory];
+      const pending = pendingFor(agentId);
+      let opening: Message | undefined;
+      if (history.length === 0) {
+        opening = {
+          role: "user",
+          content: buildInitialMessage(agentId, pending),
+        };
+      } else if (pending.length > 0) {
+        opening = {
+          role: "user",
+          content: formatMessages(agentId, pending, false),
+        };
+      } else if (isManager) {
+        const status = managerStatusText(false);
+        opening = {
+          role: "user",
+          content: `# Status Update\nNo new messages.${status ? "\n" + status : ""}`,
+        };
+      }
+      if (opening) {
+        history.push(opening);
+        if (pending.length > 0) {
+          // Delivered once the session reports a history containing it.
+          entry.inFlight.set(opening, pending);
+          for (const m of pending) inFlightIds.add(m.id);
+        }
+      }
+
+      logger.info(`Running agent ${agentId}...`);
+
       const session = runAgentSession(
         agentConfig.modelConfig ?? config.modelConfig,
         {
+          ...config.sessionOptions,
           sessionId: agentId,
           systemPrompt:
             agentConfig.systemPrompt || buildDefaultSystemPrompt(agentId),
-          tools: allTools as any,
-          messages: agentState.conversationHistory,
-          initialMessage,
+          tools: allTools as Record<string, Tool>,
+          messages: history,
+          turnCount: agentState.totalTurns,
           maxTurns: config.maxTurnsPerSession,
+          maxTotalTurns: config.maxTotalTurnsPerAgent,
           tokenLimit: config.tokenLimit,
+          abortSignal: runAbort?.signal,
           logger,
           callbacks: {
             // Pass through all extra callbacks (transcript updates, etc.)
             ...extraCallbacks,
-            // Internal callbacks that also call through to extra callbacks
+            onTurnStart: async (sessionId: string, turn: number) => {
+              agentState.totalTurns = turn;
+              await extraCallbacks.onTurnStart?.(sessionId, turn);
+            },
             onSuspend: async (sessionId: string, info: SessionSuspendInfo) => {
               const messageId = info.data?.messageId;
               if (messageId) {
@@ -1085,53 +1275,68 @@ Begin by analyzing the goal. If the goal explicitly requires external input befo
               sessionId: string,
               messages: Message[],
             ) => {
-              // Update agent's conversation history
-              agentState.conversationHistory = messages;
+              // Copy: the array belongs to the live session.
+              agentState.conversationHistory = [...messages];
               await extraCallbacks.onMessagesUpdate?.(sessionId, messages);
+              // Only now (history in state, consumer hook done) are injected
+              // messages considered delivered.
+              await confirmDelivered(entry, messages);
+              await emitStateChange();
+            },
+            onUsage: async (sessionId: string, info: UsageInfo) => {
+              recordUsage(agentId, diffUsage(info.totals, entry.lastUsage));
+              entry.lastUsage = { ...info.totals };
+              await emit("onUsage", agentId, info, getUsage());
+              await extraCallbacks.onUsage?.(sessionId, info);
             },
           },
         },
       );
-
-      // Track this session
-      activeAgentSessions.add(session);
+      entry.session = session;
 
       const result = await session;
 
-      // Remove from active sessions
-      activeAgentSessions.delete(session);
+      agentState.conversationHistory = [...result.messages];
+      agentState.totalTurns = result.totalTurns;
+      // Usage not reported via onUsage (e.g. calls without provider usage)
+      recordUsage(agentId, diffUsage(result.usage, entry.lastUsage));
+      entry.lastUsage = { ...result.usage };
+      await confirmDelivered(entry, result.messages);
+      reconcileUndelivered(agentId, entry, result.undeliveredMessages);
 
-      // Update conversation history
-      agentState.conversationHistory = result.messages;
-
-      // Handle different completion reasons
-      if (result.completionReason === "suspended") {
-        return {
-          agentId,
-          suspended: true,
-          suspendInfo: result.suspendInfo,
-          finalOutput: result.finalOutput,
-          completionReason: "suspended",
-        };
-      }
-
-      if (result.completionReason === "task_complete") {
-        await handleTaskCompletion(agentId, result.finalOutput);
-        return {
-          agentId,
-          completed: true,
-          finalOutput: result.finalOutput,
-          completionReason: "task_complete",
-        };
-      }
-
-      // Other completion reasons (max_turns, error)
-      return {
+      const base = {
         agentId,
         finalOutput: result.finalOutput,
-        completionReason: result.completionReason,
+        totalTurns: result.totalTurns,
+        usage: result.usage,
       };
+
+      switch (result.completionReason) {
+        case "suspended":
+          return {
+            ...base,
+            suspended: true,
+            suspendInfo: result.suspendInfo,
+            completionReason: "suspended",
+          };
+        case "task_complete":
+          await handleTaskCompletion(agentId, result.finalOutput);
+          return { ...base, completed: true, completionReason: "task_complete" };
+        case "error":
+          return {
+            ...base,
+            completionReason: "error",
+            ...(result.error ? { error: result.error } : {}),
+          };
+        default:
+          // "max_turns" | "stopped"
+          logger.info(
+            `Agent ${agentId} session ended: ${result.completionReason}`,
+          );
+          return { ...base, completionReason: result.completionReason };
+      }
     } catch (error) {
+      revertAllInFlight(agentId, entry);
       logger.error(`Error running agent ${agentId}:`, error);
       return {
         agentId,
@@ -1141,6 +1346,77 @@ Begin by analyzing the goal. If the goal explicitly requires external input befo
       };
     }
   }
+
+  // ---- Public API ----------------------------------------------------------------
+
+  const team: AgentTeam = {
+    teamId: config.teamId,
+
+    get state() {
+      return state;
+    },
+
+    async run(): Promise<TeamRunResult> {
+      if (runActive) throw new Error("run() is already in progress");
+      runActive = true;
+      // The scheduler never runs in a callback context, even if run() was
+      // started from inside a callback.
+      const p = callbackContext.exit(() => runScheduler());
+      runPromise = p;
+      try {
+        return await p;
+      } finally {
+        runActive = false;
+        runPromise = undefined;
+        runAbort = undefined;
+      }
+    },
+
+    async stop(): Promise<AgentTeamState> {
+      if (!runPromise) return state;
+      logger.info("Stop requested");
+      shouldStop = true;
+      runAbort?.abort();
+      wake();
+      if (!inCallback()) await runPromise.catch(() => {});
+      return state;
+    },
+
+    async deliverMessageReply(
+      messageId: string,
+      replyContent: string,
+    ): Promise<boolean> {
+      const originalMessage = state.messages.find((m) => m.id === messageId);
+      if (!originalMessage || originalMessage.type !== "ask") {
+        logger.error(
+          `Cannot deliver reply - message ${messageId} not found or not an ask`,
+        );
+        return false;
+      }
+      const reply: TeamMessage = {
+        id: nextMessageId(),
+        from: originalMessage.to,
+        to: originalMessage.from,
+        type: "tell",
+        content: replyContent,
+        // Pending until it is in the asker's conversation history.
+        status: "pending",
+        inReplyTo: messageId,
+        createdAt: new Date().toISOString(),
+      };
+      state.messages.push(reply);
+      emit("onMessageSent", reply);
+      answerAsk(originalMessage);
+      // Safe to call while run() is in flight: a running asker gets the reply
+      // injected; otherwise the scheduler is woken and relaunches it.
+      dispatch(reply.to);
+      emitStateChange();
+      await settle(callbackChain);
+      return true;
+    },
+
+    getUsage,
+  };
 
   return team;
 }

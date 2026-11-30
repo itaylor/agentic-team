@@ -14,10 +14,16 @@ export type {
   TeamMessage,
   WorkItem,
   AgentRunResult,
+  TeamRunResult,
+  TeamUsage,
   TeamCallbacks,
+  TeamSessionOptions,
   // Re-exported from agentic-loop
   Message,
   ModelConfig,
   Logger,
   SessionCallbacks,
+  CompletionReason,
+  UsageTotals,
+  UsageInfo,
 } from "./types.js";

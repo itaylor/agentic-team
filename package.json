@@ -1,6 +1,6 @@
 {
   "name": "@itaylor/agentic-team",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "A library for coordinating teams of AI agents working together toward a goal",
   "type": "module",
   "main": "dist/index.js",
@@ -11,15 +11,17 @@
   },
   "files": [
     "dist",
-    "README.md"
+    "README.md",
+    "CHANGELOG.md"
   ],
   "scripts": {
-    "build": "tsc",
-    "build:watch": "tsc --watch",
     "clean": "rm -rf dist",
-    "test": "npm run test:integration",
-    "test:integration": "node --import tsx --test test/**/*.test.ts",
-    "test:watch": "node --import tsx --test --watch test/**/*.test.ts"
+    "build": "npm run clean && tsc",
+    "build:watch": "tsc --watch",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.test.json",
+    "prepack": "npm run build",
+    "test": "node --import tsx --test --test-concurrency=1 \"test/**/*.test.ts\"",
+    "test:watch": "node --import tsx --test --watch \"test/**/*.test.ts\""
   },
   "keywords": [
     "agent",
@@ -33,14 +35,15 @@
   "author": "ian.b.taylor@gmail.com",
   "license": "MIT",
   "dependencies": {
-    "@itaylor/agentic-loop": "^0.4.0",
-    "zod": "^4.3.5"
+    "@itaylor/agentic-loop": "^0.5.1",
+    "ai": "^7.0.185",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@ai-sdk/openai": "^3.0.41",
-    "@types/node": "^22.10.2",
-    "ai-sdk-ollama": "^3.8.0",
-    "tsx": "^4.21.0",
-    "typescript": "^5.7.2"
+    "@ai-sdk/openai": "^4.0.126",
+    "@types/node": "^26.6.11",
+    "ai-sdk-ollama": "^4.6.4",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2"
   }
 }
